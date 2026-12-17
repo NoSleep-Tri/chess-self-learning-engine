@@ -258,6 +258,10 @@ def main() -> None:
     ap.add_argument("--material", type=int, default=0,
                     help="số vị trí tổng hợp chênh lệch quân lực để bồi "
                          "value head (khuyến nghị 6000-10000)")
+    ap.add_argument("--material-repeat", type=int, default=1,
+                    help="nhân bản ví dụ quân lực (×N) để gradient value "
+                         "không bị nhãn kết quả ván (±1, nhiều ván thắng "
+                         "hết giờ) lấn át")
     ap.add_argument("--add-to-buffer", action="store_true",
                     help="nạp ví dụ dataset vào replay buffer của checkpoint")
     args = ap.parse_args()
@@ -277,10 +281,13 @@ def main() -> None:
     samples, fens = load_jsonl(args.data, config)
     print(f"  {len(samples)} vị trí hợp lệ")
     n_real = len(samples)
+    synth: list = []
     if args.material > 0:
         synth = generate_material(fens, config, args.material)
-        print(f"  + {len(synth)} vị trí tổng hợp quân lực (gỡ 1-4 quân, "
-              f"nhãn value = material_z)")
+        synth = synth * max(1, int(args.material_repeat))
+        print(f"  + {len(synth)} ví dụ tổng hợp quân lực "
+              f"(gỡ 1-4 quân, nhãn value = material_z, "
+              f"x{args.material_repeat})")
 
     print(f"\n== Trước khi train (checkpoint {args.checkpoint}, "
           f"iteration {ck['iteration']}) ==")
