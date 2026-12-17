@@ -91,6 +91,8 @@ class Config:
     teacher_multipv: int = 4     # số nước tốt nhất thầy gợi ý -> policy target
     teacher_tau: float = 50.0    # nhiệt độ softmax (cp) cho policy target của thầy
     teacher_value_scale: float = 400.0  # value = tanh(cp/400): ±100cp≈0.24, ±400≈0.76
+    teacher_repeat: int = 1      # nhân bản mỗi ví dụ thầy (ví dụ ×N vào buffer =
+                                 # tăng trọng số "học bắt chước", không tốn CPU thầy)
 
     # ---- Hệ thống --------------------------------------------------------
     device: str = "cpu"

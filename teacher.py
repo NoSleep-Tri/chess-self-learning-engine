@@ -109,9 +109,12 @@ def run_teacher_phase(positions, buffer: ReplayBuffer, config) -> dict | None:
         examples = label_positions(engine, sample, config)
     finally:
         engine.quit()
-    buffer.extend(examples)
+    if not examples:
+        return None
+    buffer.extend(examples * max(1, int(getattr(config, "teacher_repeat", 1))))
     return {"cham": len(examples), "of": k,
-            "depth": config.teacher_depth, "multipv": config.teacher_multipv}
+            "depth": config.teacher_depth, "multipv": config.teacher_multipv,
+            "xN": max(1, int(getattr(config, "teacher_repeat", 1)))}
 
 
 def _harvest(model, config, games: int, sims: int) -> list:
@@ -137,6 +140,8 @@ def main() -> None:
                     help="epoch train sau khi nạp dữ liệu thầy (mặc định 2)")
     ap.add_argument("--depth", type=int, default=None)
     ap.add_argument("--multipv", type=int, default=None)
+    ap.add_argument("--repeat", type=int, default=None,
+                    help="nhân bản ví dụ thầy (tăng trọng số học bắt chước)")
     args = ap.parse_args()
 
     ck = load_checkpoint(args.checkpoint)
@@ -147,6 +152,8 @@ def main() -> None:
         config.teacher_depth = args.depth
     if args.multipv is not None:
         config.teacher_multipv = args.multipv
+    if args.repeat is not None:
+        config.teacher_repeat = args.repeat
 
     torch.set_num_threads(config.num_threads)
     model = ChessNet(config)
@@ -173,8 +180,9 @@ def main() -> None:
         examples = label_positions(engine, random.sample(positions, k), config)
     finally:
         engine.quit()
-    buffer.extend(examples)
-    print(f"  da cham {len(examples)}/{k} vi tri -> buffer {len(buffer)}")
+    buffer.extend(examples * max(1, int(config.teacher_repeat)))
+    print(f"  da cham {len(examples)}/{k} vi tri (x{config.teacher_repeat}) "
+          f"-> buffer {len(buffer)}")
 
     stats = train_epochs(model, optimizer, buffer, config, ck["iteration"])
     print("  train:", stats)
