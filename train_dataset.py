@@ -36,7 +36,7 @@ try:
 except Exception:
     pass
 
-from chess_game import board_to_input, move_to_index
+from chess_game import board_to_input, material_z, move_to_index
 from config import Config
 from network import ChessNet
 from trainer import load_checkpoint, save_checkpoint
@@ -70,10 +70,19 @@ def load_jsonl(path: str, config) -> tuple:
                 bad_move += 1
                 continue
 
-            # value: kết quả ván quy về bên đang đi (như self_play)
+            # value: kết quả ván quy về bên đang đi (như self_play),
+            # NHƯNG hòa trộn với quân lực khi thế lệch rõ — dataset có nhiều
+            # ván thắng do HẾT GIỜ (khi đang thua quân) nên nhãn kết quả ván
+            # dạy value head "quân lực không quan trọng". Công thức:
+            #   w = min(0.7, |material_z|);  value = (1-w)*kq_van + w*quan_luc
+            # Thế cân bằng (w=0) giữ nguyên kết quả ván; thế lệch nặng bám
+            # quân lực (tin cậy hơn kết quả bullet nhanh).
             res = rec.get("result", "*")
             z = 1 if res == "1-0" else -1 if res == "0-1" else 0
             sign = 1 if board.turn == chess.WHITE else -1
+            mz = material_z(board)
+            w = min(0.7, abs(mz))
+            value = (1 - w) * (sign * z) + w * (sign * mz)
 
             planes = board_to_input(board, [], config.history,
                                     config.use_repetition_plane,
@@ -82,7 +91,7 @@ def load_jsonl(path: str, config) -> tuple:
             policy[move_to_index(move, board)] = 1.0
             legal = np.array([move_to_index(mv, board)
                               for mv in board.legal_moves], dtype=np.int64)
-            samples.append((planes, policy, sign * z, legal))
+            samples.append((planes, policy, value, legal))
             fens.append(rec["fen"])
     if bad_fen or bad_move:
         print(f"  (bỏ qua: {bad_fen} FEN lỗi, {bad_move} nước không hợp lệ)")
