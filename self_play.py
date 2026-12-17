@@ -116,15 +116,19 @@ def _opening_board(config) -> chess.Board:
     return chess.Board()
 
 
-def play_game(network, config):
+def play_game(network, config, collect_positions: bool = False):
     """Một ván tự chơi từ vị trí xuất phát.
 
     Trả về (examples, info), mỗi example là (planes, policy_target, value_target).
     Value target đã quy đổi theo góc nhìn của bên đã đi nước đó.
+
+    `collect_positions=True` -> trả thêm list (board, planes) song song với
+    `examples`: các vị trí này sẽ được thầy Stockfish phân tích lại (teacher).
     """
     board = _opening_board(config)
     prev_planes = []
     examples = []
+    positions = []
     move_number = 0
     seen = defaultdict(int)
     seen[board._transposition_key()] += 1
@@ -161,6 +165,8 @@ def play_game(network, config):
                                 use_repetition, extended)
         player_sign = 1 if board.turn == chess.WHITE else -1
         examples.append((planes, result.policy_target.copy(), player_sign))
+        if collect_positions:
+            positions.append((board.copy(), planes))
 
         if not result.moves:
             break
@@ -201,4 +207,6 @@ def play_game(network, config):
         training = [(planes, policy, sign * z)
                     for planes, policy, sign in examples]
     info = {"plies": move_number, "result": z, "reason": reason}
+    if collect_positions:
+        return training, info, positions
     return training, info

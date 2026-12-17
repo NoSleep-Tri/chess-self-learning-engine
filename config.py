@@ -78,6 +78,20 @@ class Config:
                                     # áp cho cả buffer cũ). Tanh với nhãn ±1 bị đẩy bão
                                     # hoà -> mạng "lúc nào cũng chấm mình thắng".
 
+    # ---- Thầy Stockfish (imitation learning) ------------------------------
+    # "Học phải có thầy": mỗi teacher_every iteration, Stockfish phân tích
+    # teacher_positions vị trí lấy từ ván self-play rồi mạng học bắt chước:
+    #   - policy target = softmax trên điểm centipawn của teacher_multipv nước tốt nhất
+    #   - value target  = tanh(cp / teacher_value_scale) (theo bên đang đi)
+    # Vẫn tự chơi + tự học như cũ; thầy chỉ "chấm bài" cho vị trí đã đi.
+    teacher_stockfish: str = ""  # đường dẫn exe Stockfish ("" = tắt thầy)
+    teacher_every: int = 0       # mỗi N iteration gọi thầy (0 = tắt)
+    teacher_positions: int = 64  # số vị trí thầy chấm mỗi lần gọi
+    teacher_depth: int = 12      # độ sâu suy nghĩ của thầy (10-16 hợp lý trên CPU yếu)
+    teacher_multipv: int = 4     # số nước tốt nhất thầy gợi ý -> policy target
+    teacher_tau: float = 50.0    # nhiệt độ softmax (cp) cho policy target của thầy
+    teacher_value_scale: float = 400.0  # value = tanh(cp/400): ±100cp≈0.24, ±400≈0.76
+
     # ---- Hệ thống --------------------------------------------------------
     device: str = "cpu"
     num_threads: int = 4

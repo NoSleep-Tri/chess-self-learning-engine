@@ -31,6 +31,7 @@ from config import Config
 from evaluate import play_match
 from network import ChessNet
 from self_play import play_game
+from teacher import run_teacher_phase
 from trainer import (ReplayBuffer, load_checkpoint, save_checkpoint,
                      train_epochs)
 
@@ -155,12 +156,27 @@ def main() -> None:
                 break
 
             log(f"\n===== ITERATION {iteration} =====", config.log_file)
+            teacher_on = (getattr(config, "teacher_every", 0) > 0
+                          and bool(getattr(config, "teacher_stockfish", "")))
+            all_positions = []
             for g in range(config.games_per_iteration):
-                examples, info = play_game(model, config)
+                if teacher_on:
+                    examples, info, positions = play_game(
+                        model, config, collect_positions=True)
+                    all_positions.extend(positions)
+                else:
+                    examples, info = play_game(model, config)
                 buffer.extend(examples)
                 log(f"  ván {g + 1}/{config.games_per_iteration}: {info} "
                     f"| examples={len(examples)} | buffer={len(buffer)}",
                     config.log_file)
+
+            # Thầy Stockfish chấm các vị trí vừa tự chơi (imitation learning)
+            if (teacher_on and iteration % config.teacher_every == 0
+                    and all_positions):
+                tstats = run_teacher_phase(all_positions, buffer, config)
+                if tstats:
+                    log(f"  teacher: {tstats}", config.log_file)
 
             stats = train_epochs(model, optimizer, buffer, config, iteration)
             log(f"  train: {stats}", config.log_file)

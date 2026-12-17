@@ -329,7 +329,8 @@ Nếu dùng `extended_state=True`, input là 20 kênh và **phải huấn luyệ
 
 - Batch hoá MCTS (gọi mạng một lần cho nhiều leaf) → tăng tốc đáng kể.
 - Mặc định `extended_state=True` + `history ≥ 2` khi đã có đủ tài nguyên.
-- Đấu với engine bên ngoài qua UCI để đo trình độ thật.
+- Đấu với engine bên ngoài qua UCI để đo trình độ thật (vd `evaluate.py`
+  đấu với chính Stockfish làm thầy — đánh giá Elo khách quan).
 
 ## 14. Gói bộ não AI thành 1 file HTML
 
@@ -371,3 +372,55 @@ Chẩn đoán được dùng để đánh giá sửa chữa:
 - Mục tiêu hợp lý: thế khởi điểm gần 0 (cờ mới bắt đầu thì không bên
   nào hơn), tỉ lệ `|v|>0,9` giảm rõ, vẫn giữ được tín hiệu thắng/thua
   (không phải kéo mọi thứ về 0).
+
+## 16. Thầy Stockfish (imitation learning)
+
+"Học phải có thầy": tự chơi không thì mạng tiến chậm (mất hàng nghìn iteration
+mới biết nhìn nước ăn quân). `teacher.py` dùng **Stockfish** để chấm bài các
+vị trí self-play, mạng học bắt chước thầy — vẫn tự chơi, tự học như cũ, thầy
+chỉ thêm tín hiệu chất lượng cao (kiểu Expert Iteration).
+
+### Cài thầy (1 lần)
+
+```powershell
+# Tải bản chính thức từ GitHub release của Stockfish (vd sf_19):
+# https://github.com/official-stockfish/Stockfish/releases
+# Giải nén file exe vào thư mục stockfish/ (đã nằm trong .gitignore)
+```
+
+### Chạy
+
+```powershell
+# Mẻ khởi động: chơi nhanh vài ván, thầy chấm 600 vị trí rồi train
+python teacher.py --positions 600 --games 6
+
+# Huấn luyện có thầy (mỗi 3 iteration, thầy chấm 64 vị trí từ ván vừa chơi)
+python train.py --resume-from checkpoints/latest.pt --save-buffer `
+  --teacher-stockfish stockfish/stockfish.exe --teacher-every 3 `
+  --teacher-positions 64 --teacher-depth 12
+```
+
+### Thầy chấm như thế nào
+
+- Lấy ngẫu nhiên `teacher_positions` vị trí trong các ván self-play vừa chơi.
+- Stockfish phân tích `depth=12` (tuning bằng `--teacher-depth`), `multipv=4`.
+- **Policy target** = softmax trên điểm centipawn (`teacher_tau=50`) của 4 nước
+  tốt nhất thầy tìm được → mạng học "nước nào hay theo thầy".
+- **Value target** = `tanh(cp / 400)`: ±100cp ≈ 0,24 · ±400cp ≈ 0,76 ·
+  chiếu hết ≈ ±1 → đánh giá của thầy, quy về bên đang đi.
+- Ví dụ được nạp vào **cùng replay buffer**, huấn luyện bằng đúng loss cũ
+  (CE + MSE) — không cần thay đổi gì khác.
+
+| Tham số | Ý nghĩa | Mặc định |
+|---------|---------|---------|
+| `teacher_stockfish` | đường dẫn exe (`""` = tắt) | `""` |
+| `teacher_every` | mỗi N iteration gọi thầy | 0 (tắt) |
+| `teacher_positions` | vị trí chấm mỗi lần gọi | 64 |
+| `teacher_depth` | độ sâu thầy suy nghĩ | 12 |
+| `teacher_multipv` | số nước tốt nhất thầy gợi ý | 4 |
+| `teacher_tau` | nhiệt độ softmax (cp) cho policy | 50 |
+| `teacher_value_scale` | cp chia để ra value (`tanh(cp/scale)`) | 400 |
+
+> Lưu ý: máy yếu thì giảm `teacher_depth` xuống 10–11 hoặc tăng
+> `teacher_every` lên 5–10. Thầy tốn CPU cả trong lúc self-play chạy —
+> nếu máy chỉ có 4 nhân, giữ `Threads=2` cho Stockfish như mặc định.

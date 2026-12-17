@@ -6,3 +6,5 @@ __pycache__/
 game.html
 checkpoints/config.json
 .venv/
+stockfish/
+*.zip

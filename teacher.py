@@ -1,0 +1,191 @@
+"""Thầy Stockfish: chấm bài vị trí self-play -> mạng học bắt chước (imitation).
+
+Mỗi lần gọi thầy (`teacher_every` iteration trong train.py, hoặc chạy tay
+`python teacher.py`), Stockfish phân tích `teacher_positions` vị trí lấy từ
+các ván self-play vừa chơi:
+
+  - policy target = softmax trên điểm centipawn (temperature `teacher_tau`)
+    của `teacher_multipv` nước tốt nhất thầy tìm được
+  - value target  = tanh(cp / `teacher_value_scale`) theo bên đang đi
+
+Ví dụ cp: ±100 ~ 0.24, ±400 ~ 0.76, chiếu hết/thiếu quân ~ ±1.
+
+Chạy khởi động một mẻ lớn (khuyến nghị sau khi bật thầy lần đầu):
+
+    python teacher.py --positions 600 --games 6
+"""
+from __future__ import annotations
+
+import argparse
+import random
+import sys
+from collections import deque
+from dataclasses import replace
+
+import chess
+import chess.engine
+import numpy as np
+import torch
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+from chess_game import POLICY_SIZE, move_to_index
+from config import Config
+from network import ChessNet
+from self_play import play_game
+from trainer import ReplayBuffer, load_checkpoint, save_checkpoint, train_epochs
+
+
+def open_engine(config) -> chess.engine.SimpleEngine:
+    if not config.teacher_stockfish:
+        raise ValueError("chua dat teacher_stockfish (duong den exe Stockfish)")
+    eng = chess.engine.SimpleEngine.popen_uci(config.teacher_stockfish)
+    # 2 luồng + 64MB hash: đủ mạnh cho depth 12-16 mà không "đói" CPU
+    # khỏi vòng self-play/train đang chạy song song.
+    eng.configure({"Threads": 2, "Hash": 64})
+    return eng
+
+
+def label_positions(engine, positions, config) -> list:
+    """Chấm `positions` (list[(board, planes)]) -> list example đã có nhãn thầy."""
+    tau = float(config.teacher_tau)
+    vscale = float(config.teacher_value_scale)
+    depth = int(config.teacher_depth)
+    examples = []
+    for board, planes in positions:
+        if board.is_game_over():
+            continue
+        n_legal = len(list(board.legal_moves))
+        if n_legal == 0:
+            continue
+        mpv = max(1, min(int(config.teacher_multipv), n_legal))
+        try:
+            infos = engine.analyse(board, chess.engine.Limit(depth=depth),
+                                   multipv=mpv)
+        except Exception:
+            continue  # vị trí lỗi -> bỏ qua, không làm hỏng cả mẻ
+        if isinstance(infos, dict):
+            infos = [infos]
+
+        scored = []
+        for info in infos:
+            pv = info.get("pv") or []
+            if not pv:
+                continue
+            mv = pv[0]
+            if mv not in board.legal_moves:
+                continue
+            cp = info["score"].white().score(mate_score=10000)
+            if cp is None:
+                continue
+            scored.append((mv, cp))
+        if not scored:
+            continue
+
+        # cp quy về góc nhìn bên đang đi (đúng quy ước value của buffer)
+        stm = 1.0 if board.turn == chess.WHITE else -1.0
+        cps = np.array([c for _, c in scored], dtype=np.float64) * stm
+        w = np.exp((cps - cps.max()) / tau)
+        w /= w.sum()
+        policy = np.zeros(POLICY_SIZE, dtype=np.float64)
+        for (mv, _), wi in zip(scored, w):
+            policy[move_to_index(mv, board)] += wi
+        value = float(np.tanh(cps.max() / vscale))
+        examples.append((planes, policy, value))
+    return examples
+
+
+def run_teacher_phase(positions, buffer: ReplayBuffer, config) -> dict | None:
+    """Lấy mẫu vị trí, nhờ thầy chấm, nạp vào buffer. Trả về stats (None nếu tắt)."""
+    if not positions or not getattr(config, "teacher_stockfish", ""):
+        return None
+    k = min(int(config.teacher_positions), len(positions))
+    sample = random.sample(positions, k)
+    engine = open_engine(config)
+    try:
+        examples = label_positions(engine, sample, config)
+    finally:
+        engine.quit()
+    buffer.extend(examples)
+    return {"cham": len(examples), "of": k,
+            "depth": config.teacher_depth, "multipv": config.teacher_multipv}
+
+
+def _harvest(model, config, games: int, sims: int) -> list:
+    """Chơi nhanh `games` ván để thu vị trí (board, planes) cho thầy chấm."""
+    fast = replace(config, num_simulations=sims)
+    out = []
+    for _ in range(games):
+        _ex, _info, positions = play_game(model, fast, collect_positions=True)
+        out.extend(positions)
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Thầy Stockfish chấm mẻ lớn")
+    ap.add_argument("--checkpoint", default="checkpoints/latest.pt")
+    ap.add_argument("--positions", type=int, default=600,
+                    help="số vị trí tối đa thầy chấm (mặc định 600)")
+    ap.add_argument("--games", type=int, default=6,
+                    help="số ván self-play nhanh để thu vị trí (mặc định 6)")
+    ap.add_argument("--sims", type=int, default=15,
+                    help="số simulate/ván thu thập (mặc định 15, cho nhanh)")
+    ap.add_argument("--epochs", type=int, default=2,
+                    help="epoch train sau khi nạp dữ liệu thầy (mặc định 2)")
+    ap.add_argument("--depth", type=int, default=None)
+    ap.add_argument("--multipv", type=int, default=None)
+    args = ap.parse_args()
+
+    ck = load_checkpoint(args.checkpoint)
+    config = Config(**ck["config"])
+    if not config.teacher_stockfish:
+        config.teacher_stockfish = "stockfish/stockfish.exe"
+    if args.depth is not None:
+        config.teacher_depth = args.depth
+    if args.multipv is not None:
+        config.teacher_multipv = args.multipv
+
+    torch.set_num_threads(config.num_threads)
+    model = ChessNet(config)
+    model.load_state_dict(ck["model"])
+    model.eval()
+    optimizer = torch.optim.Adam(model.parameters(), lr=config.lr,
+                                 weight_decay=config.weight_decay)
+    optimizer.load_state_dict(ck["optimizer"])
+    buffer = ReplayBuffer(config.replay_buffer_size)
+    buffer.data = deque(ck["buffer"], maxlen=config.replay_buffer_size)
+
+    print(f"Checkpoint {args.checkpoint} (iteration {ck['iteration']}) | "
+          f"buffer {len(buffer)} | thầy depth {config.teacher_depth}, "
+          f"multipv {config.teacher_multipv}")
+
+    print(f"Dang choi {args.games} van thu vi tri (sims={args.sims})...")
+    positions = _harvest(model, config, args.games, args.sims)
+    print(f"  thu duoc {len(positions)} vi tri")
+
+    print(f"Thay Stockfish cham toi {args.positions} vi tri...")
+    k = min(args.positions, len(positions))
+    engine = open_engine(config)
+    try:
+        examples = label_positions(engine, random.sample(positions, k), config)
+    finally:
+        engine.quit()
+    buffer.extend(examples)
+    print(f"  da cham {len(examples)}/{k} vi tri -> buffer {len(buffer)}")
+
+    stats = train_epochs(model, optimizer, buffer, config, ck["iteration"])
+    print("  train:", stats)
+
+    save_checkpoint(args.checkpoint, model, optimizer, buffer, config,
+                    ck["iteration"], ck.get("extra", {}))
+    print(f"Da luu {args.checkpoint}. Chay tiep: python train.py "
+          f"--resume-from {args.checkpoint} --save-buffer "
+          f"--teacher-stockfish {config.teacher_stockfish} "
+          f"--teacher-every 3 --teacher-positions 64")
+
+
+if __name__ == "__main__":
+    main()
