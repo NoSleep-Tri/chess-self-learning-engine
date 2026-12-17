@@ -45,9 +45,10 @@ from trainer import load_checkpoint, save_checkpoint
 # ---------------------------------------------------------------------------
 # Dữ liệu
 # ---------------------------------------------------------------------------
-def load_jsonl(path: str, config) -> list:
-    """Đọc JSONL -> list[(planes, policy_onehot, value)] (value theo bên đi)."""
+def load_jsonl(path: str, config) -> tuple:
+    """Đọc JSONL -> (samples, fens): samples = list[(planes, policy, value, legal)]."""
     samples = []
+    fens = []
     bad_fen = bad_move = 0
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -82,9 +83,56 @@ def load_jsonl(path: str, config) -> list:
             legal = np.array([move_to_index(mv, board)
                               for mv in board.legal_moves], dtype=np.int64)
             samples.append((planes, policy, sign * z, legal))
+            fens.append(rec["fen"])
     if bad_fen or bad_move:
         print(f"  (bỏ qua: {bad_fen} FEN lỗi, {bad_move} nước không hợp lệ)")
-    return samples
+    return samples, fens
+
+
+def generate_material(fens: list, config, n: int, seed: int = 0) -> list:
+    """Tạo vị trí TỔNG HỢP có chênh lệch quân lực + nhãn value = quân lực thật.
+
+    "Model không biết giá trị các quân cờ": nhãn value trong dataset toàn là
+    kết quả ván cuối (không bao giờ có bài "thiếu hậu = gần như thua"). Ở đây
+    mình gỡ 1-4 quân (trừ vua) khỏi vị trí thật -> value = material_z (góc
+    nhìn bên đi), policy = vector 0 (CE gradient = 0 -> không ảnh hưởng policy,
+    chỉ bồi value head).
+
+    Vị trí phải hợp lệ: đủ vua, không bị chiếu ngược, đúng luật (status OK).
+    """
+    from chess_game import material_z
+    rng = random.Random(seed)
+    out = []
+    tries = 0
+    while len(out) < n and tries < n * 15:
+        tries += 1
+        try:
+            b = chess.Board(rng.choice(fens))
+        except Exception:
+            continue
+        # gỡ 1-4 quân bất kỳ trừ vua -> tạo chênh lệch cả hai chiều
+        piece_sqs = [sq for sq, pc in b.piece_map().items()
+                     if pc.piece_type != chess.KING]
+        rng.shuffle(piece_sqs)
+        for sq in piece_sqs[:rng.randint(1, 4)]:
+            b.remove_piece_at(sq)
+        # sửa quyền nhập thanh theo quân còn lại (rút kinh nghiệm: gỡ quân
+        # không cập nhật castling_rights -> sai luật nếu giữ nguyên)
+        b.castling_rights = 0
+        b.ep_square = None
+        if b.status() != chess.Status.EMPTY:
+            continue
+        if b.is_game_over():
+            continue
+        planes = board_to_input(b, [], config.history,
+                                config.use_repetition_plane,
+                                config.extended_state)
+        sign = 1 if b.turn == chess.WHITE else -1
+        policy = np.zeros(4672, dtype=np.float64)  # không học policy
+        legal = np.array([move_to_index(mv, b) for mv in b.legal_moves],
+                         dtype=np.int64)
+        out.append((planes, policy, sign * material_z(b), legal))
+    return out
 
 
 def verify_pgn(pgn_path: str, jsonl_path: str) -> None:
@@ -205,6 +253,9 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--lr", type=float, default=None)
     ap.add_argument("--batch-size", type=int, default=256)
+    ap.add_argument("--material", type=int, default=0,
+                    help="số vị trí tổng hợp chênh lệch quân lực để bồi "
+                         "value head (khuyến nghị 6000-10000)")
     ap.add_argument("--add-to-buffer", action="store_true",
                     help="nạp ví dụ dataset vào replay buffer của checkpoint")
     args = ap.parse_args()
@@ -221,19 +272,25 @@ def main() -> None:
     model.eval()
 
     print(f"\n== Dữ liệu == ({args.data})")
-    samples = load_jsonl(args.data, config)
+    samples, fens = load_jsonl(args.data, config)
     print(f"  {len(samples)} vị trí hợp lệ")
+    n_real = len(samples)
+    if args.material > 0:
+        synth = generate_material(fens, config, args.material)
+        print(f"  + {len(synth)} vị trí tổng hợp quân lực (gỡ 1-4 quân, "
+              f"nhãn value = material_z)")
 
     print(f"\n== Trước khi train (checkpoint {args.checkpoint}, "
           f"iteration {ck['iteration']}) ==")
-    print(" ", fmt(evaluate(model, samples, config)))
+    print(" ", fmt(evaluate(model, samples, config)))  # chỉ đánh giá data thật
 
     print(f"\n== Train {args.epochs} epoch, lr="
           f"{args.lr or config.lr} ==")
-    train(model, samples, config, args.epochs,
-          args.lr or config.lr, args.batch_size)
+    train(model, samples + (synth if args.material > 0 else []),
+          config, args.epochs, args.lr or config.lr, args.batch_size)
 
-    print("\n== Sau khi train ==")
+    print("\n== Sau khi train (data thật; value trên vị trí quân lực ở "
+          "diag_material.py) ==")
     print(" ", fmt(evaluate(model, samples, config)))
 
     if args.add_to_buffer:
