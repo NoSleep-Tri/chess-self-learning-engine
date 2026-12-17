@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.pt
+*.tmp
+*.log
+game.html
+checkpoints/config.json
+.venv/

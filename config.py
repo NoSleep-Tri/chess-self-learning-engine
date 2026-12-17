@@ -1,0 +1,108 @@
+"""Cấu hình trung tâm cho engine tự học.
+
+Mọi hyperparameter đều nằm ở đây và có thể ghi đè qua command-line
+khi chạy `train.py` (xem `Config.from_args`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from dataclasses import asdict, dataclass, fields
+
+
+@dataclass
+class Config:
+    # ---- Mạng neural ----------------------------------------------------
+    num_channels: int = 32          # số filter của các block residual
+    num_blocks: int = 3             # số block residual
+    history: int = 1                # số vị trí trong quá khứ đưa vào input (H)
+                                    # input có 14 * history kênh
+    use_repetition_plane: bool = False  # kênh "lặp nước" (tốn CPU, mặc định tắt)
+    extended_state: bool = False        # True = thêm 4 kênh nhập thành + 1 kênh en passant
+                                        # (input 19 kênh thay vì 14; cần huấn luyện lại từ đầu)
+
+    # ---- MCTS ------------------------------------------------------------
+    num_simulations: int = 10       # số lượt simulate cho mỗi nước trong self-play
+    cpuct: int = 2                  # hệ số exploration trong PUCT
+    temp_initial: float = 1.0       # temperature khi chọn nước (đầu game)
+    temp_moves: int = 10            # số nước đầu dùng temp_initial
+    temp_final: float = 0.2         # temperature sau temp_moves (0 = greedy thuần,
+                                    # 0.2~0.3 = vẫn gần greedy nhưng phá vòng lặp)
+    detect_repetition: bool = True  # kết thúc ván khi lặp đủ lần (FIDE)
+    repetition_count: int = 3       # 3 = FIDE; 5 = luật tự động hoà mở rộng
+    avoid_repetition: bool = True   # lọc nước dẫn tới vị trí đã thấy (phá vòng lặp)
+    dirichlet_alpha: float = 0.3    # noise ở root (khuyến khích khám phá)
+    dirichlet_epsilon: float = 0.25
+
+    # ---- Self-play & huấn luyện -----------------------------------------
+    games_per_iteration: int = 2    # số ván tự chơi mỗi vòng lặp
+    epochs_per_iteration: int = 1   # số epoch train trên buffer mỗi vòng
+    batch_size: int = 64
+    replay_buffer_size: int = 20000
+    lr: float = 0.001               # learning rate khởi đầu
+    lr_decay_rate: float = 0.6      # lr *= rate mỗi lr_decay_steps iteration
+    lr_decay_steps: int = 100
+    weight_decay: float = 1e-4
+
+    # ---- Đối chiếu / gating (so sánh model mới với model cũ) -------------
+    use_gating: bool = False        # True = chỉ chấp nhận model mới nếu thắng model cũ
+    eval_games: int = 4             # số ván đấu khi so sánh
+    eval_simulations: int = 10
+
+    # ---- Checkpoint ------------------------------------------------------
+    checkpoint_dir: str = "checkpoints"
+    resume_from: str = ""           # đường dẫn checkpoint để tiếp tục ("" = không)
+    save_every: int = 1             # lưu checkpoint mỗi N iteration
+    save_buffer: bool = False       # có lưu replay buffer vào checkpoint không
+                                    # (tắt để checkpoint nhỏ; bật để resume chính xác)
+    max_snapshots: int = 5          # giữ tối đa N file iter_*.pt gần nhất (tránh đầy đĩa)
+    min_free_mb: int = 1024         # bỏ qua best/snapshot nếu đĩa còn ít hơn ngưỡng này (MB)
+    smoke_test: bool = False        # chạy 1 ván + 1 bước train rồi thoát
+    max_plies: int = 400            # giới hạn nước/ván (tránh ván không bao giờ kết thúc)
+    no_progress_plies: int = 40     # không nước bắt/quân trong 40 plies -> hoà
+                                    # (rút gọn của luật 50 nước=100 plies, chặn shuffle)
+    opening_random_plies: int = 6   # đi ngẫu nhiên N nước đầu mỗi ván self-play
+                                    # (tăng đa dạng thế cờ -> nhiều ván phân định)
+    discard_truncated: bool = True  # ván chạm max_plies bị cắt ngang -> bỏ dữ liệu,
+                                    # không gán nhãn hoà (gán hoà làm value head học sai)
+
+    # ---- Hệ thống --------------------------------------------------------
+    device: str = "cpu"
+    num_threads: int = 4
+    seed: int = 42
+    max_iterations: int = -1        # -1 = chạy vô hạn đến khi người dùng dừng
+    log_file: str = "train.log"
+
+    @classmethod
+    def from_args(cls) -> "Config":
+        """Parse command line, ghi đè lên giá trị mặc định."""
+        defaults = cls()
+        parser = argparse.ArgumentParser(
+            description="AlphaZero-style self-learning chess engine (CPU)."
+        )
+        for f in fields(cls):
+            default = getattr(defaults, f.name)
+            flag = "--" + f.name.replace("_", "-")
+            if isinstance(default, bool):
+                parser.add_argument(flag, action="store_true",
+                                    default=default, help=f"(mặc định: {default})")
+                parser.add_argument("--no-" + f.name.replace("_", "-"),
+                                    action="store_false", dest=f.name,
+                                    help=f"tắt {f.name}")
+            else:
+                parser.add_argument(flag, type=type(default),
+                                    default=default, help=f"(mặc định: {default})")
+        args = parser.parse_args()
+        return cls(**vars(args))
+
+    def to_json(self, path: str) -> None:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(asdict(self), fh, indent=2, ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, path: str) -> "Config":
+        with open(path, "r", encoding="utf-8") as fh:
+            return cls(**json.load(fh))

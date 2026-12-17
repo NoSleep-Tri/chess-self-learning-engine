@@ -1,0 +1,324 @@
+# AlphaZero Chess — Engine tự học từ đầu (không dataset, không bài giảng)
+
+Engine cờ vua tự học hoàn toàn bằng **self-play reinforcement learning**:
+AI chơi với chính nó, dùng MCTS để khám phá, dùng mạng neural để đánh giá
+và chọn nước, rồi huấn luyện lại trên chính các ván nó đã chơi. Lặp lại vô hạn.
+
+> **Không có dataset, không có file mở đầu (opening book), không có bài giảng,
+> không có weight có sẵn.** `python-chess` chỉ đóng vai trò *bộ luật* (sinh
+> nước hợp lệ, xác định thắng/thua), không phải nguồn tri thức cờ vua.
+
+---
+
+## 1. Kiến trúc tổng thể
+
+```
+                    ┌──────────────┐
+                    │  Bàn cờ mới  │
+                    └──────┬───────┘
+                           │
+        ┌──────────────────▼──────────────────┐
+        │  MCTS (mỗi nước, N simulations)     │◄─────┐
+        │  - selection theo PUCT              │      │
+        │  - expansion bằng mạng neural       │      │
+        │  - backup giá trị (đảo dấu)         │      │
+        └──────────────────┬──────────────────┘      │
+                           │ phân phối visit counts  │
+              ┌────────────▼────────────┐            │
+              │ Chọn nước (temperature) │            │
+              └────────────┬────────────┘            │
+                           │                        │
+                  ┌────────▼────────┐                │
+                  │ Kết thúc ván?   │── chưa ────────┘
+                  └────────┬────────┘
+                           │ xong
+              ┌────────────▼─────────────┐
+              │ Gán value target (z) cho │
+              │ mọi vị trí trong ván     │
+              └────────────┬─────────────┘
+                           │
+              ┌────────────▼─────────────┐
+              │   Replay buffer          │
+              └────────────┬─────────────┘
+                           │
+              ┌────────────▼─────────────┐
+              │ Train mạng (policy+value)│
+              │  L = CE(π, p) + (z-v)²   │
+              └────────────┬─────────────┘
+                           │
+              ┌────────────▼─────────────┐
+              │ Checkpoint + (tuỳ chọn)  │
+              │ so sánh với model cũ     │
+              └────────────┬─────────────┘
+                           └──► lặp lại từ đầu
+```
+
+### Các file
+
+| File | Vai trò |
+|------|---------|
+| `config.py` | Mọi hyperparameter, parse CLI, lưu/đọc config JSON |
+| `chess_game.py` | Biểu diễn bàn cờ → planes; mã hoá/giải mã nước (4672) |
+| `network.py` | Residual CNN + 2 head: policy (4672 logits), value (scalar) |
+| `mcts.py` | Cây MCTS, PUCT, expansion, backup, Dirichlet noise |
+| `self_play.py` | Sinh một ván tự chơi, tạo training examples |
+| `trainer.py` | Replay buffer, training step, save/load checkpoint |
+| `evaluate.py` | Đấu giữa 2 model (dùng cho gating) |
+| `train.py` | Vòng lặp chính: self-play → train → checkpoint → lặp |
+| `test_encoding.py` | Kiểm tra round-trip mã hoá nước |
+| `play.py` | Con người đấu với model đã học qua terminal |
+
+---
+
+## 2. Biểu diễn bàn cờ (input)
+
+Mỗi vị trí được mã thành **14 kênh 8×8**, luôn theo góc nhìn của bên đang đi
+(để mạng không cần học thêm "ai đang đi"):
+
+- 6 kênh: quân mình (pawn, knight, bishop, rook, queen, king)
+- 6 kênh: quân đối phương
+- 1 kênh: vị trí đã lặp lại hay chưa (`use_repetition_plane`, mặc định tắt vì tốn CPU)
+- 1 kênh: halfmove clock / 100 (thông tin tiến triển của ván)
+
+Nếu `history = H`, input là **14·H** kênh gồm H vị trí gần nhất. Mặc định
+`H = 1` để chạy nhanh trên CPU; tăng lên 2–4 nếu máy đủ khoẻ.
+
+## 3. Mã hoá nước đi (policy = 4672)
+
+Dùng encoding 8×8×73 của AlphaZero:
+
+- 56 plane: nước kiểu hậu (8 hướng × 7 khoảng cách)
+- 8 plane: nước mã
+- 9 plane: phong cấp dưới (3 hướng × rook/bishop/knight)
+
+Phong cấp thành hậu được mã như nước hậu thường đến hàng cuối (không cần plane
+riêng). Nhờ đó mọi nước hợp lệ ánh xạ **duy nhất** tới một chỉ số `0..4671`.
+Trước softmax, mọi chỉ số không hợp lệ bị chặn bằng `-∞` (legal move mask),
+nên mạng không bao giờ chọn nước sai luật.
+
+`test_encoding.py` đã kiểm tra round-trip trên nhiều vị trí (phong cấp, nhập
+thành, kiwipete, 50 vị trí ngẫu nhiên).
+
+## 4. Mạng neural
+
+```
+input (14·H, 8, 8)
+   │
+ conv 3×3 → BN → ReLU  (C filter)
+   │
+ [ResidualBlock × B]    (conv-BN-ReLU-conv-BN + skip)
+   │
+   ├── policy head: conv1×1 → 2 kênh → flatten → Linear → 4672 logits
+   └── value head:  conv1×1 → 1 kênh → flatten → Linear → ReLU → Linear → tanh
+```
+
+Config nhỏ (CPU, demo): `C=32, B=2`. Config lớn hơn: `C=64, B=5` (mặc định).
+
+## 5. MCTS + PUCT
+
+Với node `s`, mỗi nước `a` dẫn tới node con `s'`:
+
+```
+U(s,a)  = c_puct · P(s,a) · sqrt(N(s)) / (1 + N(s'))
+score   = -Q(s') + U(s,a)
+Q(s')   = W(s') / N(s')
+```
+
+- `P(s,a)` là prior từ mạng, `N` số lượt thăm, `W` tổng giá trị.
+- Dấu `-` vì `Q(s')` là giá trị của **đối phương**; từ góc nhìn node hiện tại
+  phải đảo dấu.
+- Khi backup, giá trị lại bị đảo dấu sau mỗi cấp (value luôn tính theo góc nhìn
+  người đang đi tại node đó).
+- Ở root thêm Dirichlet noise: `P' = (1-ε)·P + ε·Dirichlet(α)` để khuyến khích
+  khám phá.
+
+Sau N simulations, **policy target** = phân phối số lượt thăm ở root.
+Nước được đi thực tế chọn theo `counts^(1/τ)`: `τ = 1` trong `temp_moves`
+nước đầu, sau đó `τ = 0` (chọn nước thăm nhiều nhất).
+
+## 6. Hàm loss
+
+```
+L = CE(π_target, p_logits) + (z - v)²
+```
+
+- `π_target`: phân phối visit counts của MCTS.
+- `z`: kết quả ván (+1 thắng, -1 thua, 0 hoà), quy đổi theo bên đã đi nước đó.
+- `v`: đầu ra value head.
+- Optimizer Adam, weight decay, learning rate giảm dần theo số iteration.
+
+**Không có ground-truth nào từ con người** — π và z đều tự sinh ra từ self-play.
+
+## 7. Checkpoint & chạy liên tục
+
+Mỗi iteration lưu:
+
+- `checkpoints/latest.pt` — luôn cập nhật (dùng để resume); là file **duy nhất** chứa replay buffer
+- `checkpoints/best.pt` — model tốt nhất (nếu bật gating), không chứa buffer cho nhẹ
+- `checkpoints/iter_XXXXX.pt` — snapshot theo số iteration, không chứa buffer, chỉ giữ tối đa `max_snapshots` (mặc định 5) file gần nhất
+- `checkpoints/config.json` — cấu hình đã dùng
+
+> Vì sao phải tách như vậy: buffer 20.000 examples nặng ~470 MB/file. Bản đầu
+> ghi buffer vào cả 3 file mỗi iteration khiến `checkpoints/` phình lên
+> ~46 GB và làm đầy đĩa (`ios_base::badbit`). Nay `best.pt`/snapshot bỏ buffer,
+> snapshot cũ tự bị cắt, và lỗi ghi đĩa chỉ bị bỏ qua (log lại) chứ không làm
+> sập tiến trình; `latest.pt` vẫn luôn được cố ghi mỗi iteration.
+
+Checkpoint chứa: `model.state_dict`, `optimizer.state_dict`, replay buffer,
+số iteration và cấu hình. Ghi qua file `.tmp` rồi `os.replace` → **ghi nguyên tử**,
+không hỏng file nếu máy tắt đột ngột.
+
+Nhấn `Ctrl+C` → engine lưu checkpoint cuối rồi thoát graceful.
+Chạy tiếp: `python train.py --resume-from checkpoints/latest.pt`.
+
+---
+
+## 8. Hướng dẫn chạy
+
+```powershell
+# Cài đặt (đã làm)
+python -m pip install torch python-chess numpy
+
+# Kiểm tra pipeline trong 1 ván
+python train.py --smoke-test
+
+# Kiểm tra mã hoá nước
+python test_encoding.py
+
+# Chạy huấn luyện vô hạn (cấu hình mặc định)
+python train.py
+
+# Chạy cấu hình nhẹ để thấy kết quả sớm trên CPU
+python train.py --num-simulations 10 --games-per-iteration 2 --num-blocks 2 --num-channels 32 --temp-moves 8
+
+# Bật đối chiếu: chỉ giữ model mới nếu thắng model cũ (>55%)
+python train.py --use-gating --eval-games 4 --eval-simulations 10
+
+# Tiếp tục từ checkpoint
+python train.py --resume-from checkpoints/latest.pt
+
+# Đấu thử với AI (sau khi có checkpoint)
+python play.py --checkpoint checkpoints/best.pt --simulations 50 --human white
+```
+
+Log vừa in ra màn hình vừa ghi vào `train.log`.
+
+---
+
+## 9. Tuning cho máy không GPU
+
+| Tham số | Ý nghĩa | Demo nhanh | Chạy thật |
+|---------|--------|-----------|-----------|
+| `num_channels` | độ rộng mạng | 32 | 64–128 |
+| `num_blocks` | độ sâu residual | 2 | 5–15 |
+| `num_simulations` | số simulate / nước | 5–10 | 25–100+ |
+| `games_per_iteration` | ván / vòng | 1–2 | 4–20 |
+| `epochs_per_iteration` | epoch train / vòng | 1 | 1–4 |
+| `batch_size` | batch train | 32–64 | 128–256 |
+| `history` | số vị trí quá khứ | 1 | 4–8 |
+| `num_threads` | luồng CPU torch | 4 | số core vật lý |
+| `max_plies` | giới hạn nước/ván (tránh lặp vô hạn) | 200 | 400+ |
+| `no_progress_plies` | không bắt quân/nước tốt trong N plies → hoà | 60 | 60–100 |
+| `temp_final` | temperature sau `temp_moves` (0 = greedy; 0.2 phá vòng lặp) | 0.2 | 0.0–0.2 |
+| `avoid_repetition` | lọc nước dẫn tới vị trí đã thấy | True | True |
+| `detect_repetition` | kết thúc ván khi lặp theo FIDE | True | True |
+| `repetition_count` | số lần lặp để hoà (3 = FIDE, 5 = mở rộng) | 3 | 3–5 |
+| `opening_random_plies` | đi ngẫu nhiên N nước đầu ván self-play (đa dạng thế cờ) | 6 | 4–8 |
+| `discard_truncated` | bỏ dữ liệu ván bị cắt bởi `max_plies` (không gán hoà giả) | True | True |
+| `extended_state` | thêm kênh side-to-move, nhập thành, en passant | False | True (train lại từ đầu) |
+
+Mẹo:
+- Để máy chạy hết công suất, tăng `num_threads` tới số core vật lý.
+- Muốn hội tụ nhanh hơn: giảm `num_simulations` nhưng tăng `games_per_iteration`
+  → nhiều dữ liệu hơn, mỗi nước kém sâu đi một chút.
+- `temp_moves` lớn → nhiều nước ngẫ nhiên đầu ván → đa dạng dữ liệu nhưng
+  ván dài. Giảm xuống 8–15 để ván ngắn hơn.
+
+## 10. Kỳ vọng thực tế
+
+- Đây là AlphaZero thu nhỏ. Trên CPU, bạn sẽ thấy **loss policy giảm dần**,
+  ván đấu ngắn dần, và AI dần ưu tiên các nước hợp lý (ăn quân, chiếu, phát
+  triển) thay vì nước ngẫ nhiên.
+- Để đạt trình độ cao cần rất nhiều iteration (hàng ngàn giờ CPU), mạng lớn
+  và nhiều simulations. Engine này cho phép chạy liên tục + checkpoint nên bạn
+  cứ để nó chạy và quay lại xem `best.pt` sau vài giờ/ngày.
+- Nếu có GPU sau này, chỉ cần đổi `device` và tăng `num_channels/num_blocks`;
+  phần còn lại giữ nguyên.
+
+## 11. Đọc log & xử lý ván bị lặp
+
+Log mỗi iteration có dạng:
+
+```
+ván 1/2: {'plies': 94, 'result': -1, 'reason': 'CHECKMATE'} | examples=94
+train: {'policy_loss': 7.89, 'value_loss': 0.10, 'total_loss': 7.99, 'steps': 13}
+```
+
+- `policy_loss` giảm dần theo thời gian → mạng đang học được phân phối của MCTS.
+- `value_loss` nhỏ và dao động → đánh giá kết quả ván đang dần chuẩn.
+- `reason`: `CHECKMATE` / `REPETITION` (lặp 3 lần theo FIDE) /
+  `NO_PROGRESS` (60 plies không bắt quân/nước tốt) / `MAX_PLIES` / `DRAW`.
+
+**Xử lý vòng lặp lặp nước:**
+
+- `avoid_repetition = True` (mặc định): khi chọn nước đi thực tế, engine ưu tiên
+  các nước dẫn tới **vị trí chưa từng xuất hiện** trong ván, nhưng vẫn lấy theo
+  xác suất của MCTS. Ván vì thế tiếp tục tới chiếu hết / luật 50 nước / `max_plies`.
+- `detect_repetition = True` + `repetition_count = 3`: hoà đúng luật FIDE khi
+  vị trí lặp 3 lần. Điều này **chỉ an toàn vì có `avoid_repetition`**: bộ lọc
+  đã chặn hầu hết vòng lặp trước khi chúng đạt 3 lần. Nếu tắt `avoid_repetition`
+  mà vẫn bật lặp 3 lần, mọi example sẽ nhận `z = 0`, `value_loss` về ~0 và
+  mạng học sai "mọi vị trí đều hoà". Đừng làm vậy.
+- Nếu vẫn hay `MAX_PLIES`, tăng `--num-simulations` (vd 20–40) và
+  `--games-per-iteration`. Mạng càng nhìn xa thì ván càng có kết quả phân định.
+- Muốn greedy thuần: `--temp-final 0.0` (vẫn có `avoid_repetition` chặn lặp).
+- **Dấu hiệu plateau (~iteration 100)**: `policy_loss` đứng ở ~1.86, phần lớn
+  ván chạm `max_plies` với `reason: MAX_PLIES`, `value_loss` về ~0.005. Nguyên
+  nhân: ván bị cắt ngang bị gán nhãn hoà (`z=0`) nên value head học "gần như
+  mọi thế đều hoà", còn cả hai ván mỗi iteration đều từ thế khởi điểm giống
+  nhau. Cách xử lý đã mặc định trong code: `discard_truncated=True` (bỏ dữ
+  liệu ván cắt ngang) và `opening_random_plies=6` (đi ngẫu nhiên 6 nước đầu).
+  Kèm theo đó tăng `--num-simulations` và `--games-per-iteration`. Buffer đầy
+  (20.000) hoạt động FIFO: dữ liệu hoà cũ bị đẩy ra dần khi dữ liệu phân
+  định thắng/thua mới vào, không cần xoá tay.
+- **`avoid_repetition` có 3 lớp**: (1) cấm quay lại vị trí đã thấy (`_transposition_key`),
+  (2) cấm hoàn tác nước mình ngay trước, (3) cấm đi lại cùng cặp ô `from→to`
+  lần thứ 3 trở đi, và cấm quay lại cùng một *bố trí quân* (`board_fen`).
+  Lớp (3) là thứ cuối cùng dập được kiểu `Bb2↔Bc1` kéo dài 60 nước.
+- **Nếu ván vẫn kéo tới `max_plies`**: đó là hành vi "kéo dài để lấy hoà thay vì
+  thua" (hoà = 0 > thua = -1). `no_progress_plies` là hàng rào chặn shuffle:
+  quá 60 plies không bắt quân/không đi tốt thì hoà. Giảm xuống `40` nếu muốn
+  dứt khoát hơn, tăng `100` nếu muốn đúng luật FIDE 50 nước.
+
+## 12. Audit luật cờ vua (FIDE) — cái nào đã có, cái nào không
+
+`python-chess` là bộ sinh nước/kiểm tra luật; phần tự viết chỉ là *biểu diễn*
+và *kết thúc ván*. Đã kiểm bằng `test_rules.py` + `test_encoding.py`.
+
+| Luật | Trạng thái | Ghi chú |
+|------|-----------|---------|
+| Di chuyển 6 loại quân, không tự chiếu | ✅ đúng | python-chess sinh nước; MCTS chỉ lấy từ `legal_moves` |
+| Chiếu / chiếu hết | ✅ đúng | `cheap_terminal_value` = -1 cho bên bị chiếu; test khớp `outcome()` |
+| Pat (stalemate) | ✅ đúng | = 0 |
+| Thiếu quân / vị trí chết (dead position) | ✅ đúng | `is_insufficient_material()` |
+| Luật 50 nước / không tiến triển | ✅ đúng | Mặc định `no_progress_plies=60` (rút gọn để chặn shuffle); đổi `100` nếu muốn đúng FIDE 50-move |
+| Nhập thành | ✅ đúng luật | python-chess kiểm tra vua/xe chưa đi, ô trống, không đi qua/kết thúc trong chiếu |
+| En passant | ✅ đúng luật | python-chess; ô đích được mã hoá như nước thường |
+| Phong cấp hậu + 3 phong cấp dưới | ✅ đúng | encoding 9 plane riêng; round-trip test qua `test_encoding.py` |
+| Bên đang đi | ✅ đã sửa | plane 12 (chế độ base) / plane 19 (extended) |
+| Quyền nhập thành | ⚠️ chỉ đầy đủ khi `extended_state=True` | 4 plane riêng (14–17) |
+| Ô en passant | ⚠️ chỉ đầy đủ khi `extended_state=True` | plane 18 |
+| Lặp 3 lần (FIDE) / 5 lần | ✅ đúng | `detect_repetition=True`, `repetition_count=3`; đi kèm `avoid_repetition=True` để tránh z=0 toàn bộ |
+| Đề nghị hoà / đầu hàng / hết giờ | ❌ không mô hình hoá | vô nghĩa trong self-play (không có đối thủ con người) |
+| Chess960 | ❌ không hỗ trợ | encoding nhập thành giả định vua đi e1→g1/c1 |
+
+**Kết luận:** luật đi nước và kết quả ván là đúng. Hai điểm từng thiếu là
+*thông tin đầu vào* (side-to-move, castling rights, en passant) — giờ đã có.
+Nếu dùng `extended_state=True`, input là 20 kênh và **phải huấn luyện lại từ đầu**
+(checkpoint 14 kênh cũ vẫn dùng được với cấu hình mặc định).
+
+## 13. Hướng cải tiến tiếp theo
+
+- Batch hoá MCTS (gọi mạng một lần cho nhiều leaf) → tăng tốc đáng kể.
+- Mặc định `extended_state=True` + `history ≥ 2` khi đã có đủ tài nguyên.
+- Đấu với engine bên ngoài qua UCI để đo trình độ thật.

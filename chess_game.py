@@ -1,0 +1,234 @@
+"""Biểu diễn bàn cờ và mã hoá nước đi.
+
+Không dùng bất kỳ dataset hay "bài giảng" nào ở đây. `python-chess` chỉ là
+bộ luật (sinh nước hợp lệ, xác định thắng/thua) — coi như luật chơi, không
+phải dữ liệu huấn luyện. Engine tự học hoàn toàn từ self-play.
+
+Encoding tuân theo cách của AlphaZero:
+  - Input: 14 kênh cho mỗi vị trí trong lịch sử (H vị trí).
+  - Policy: 8 * 8 * 73 = 4672 chỉ số.
+"""
+
+from __future__ import annotations
+
+from typing import List, Optional, Tuple
+
+import chess
+import numpy as np
+
+# 14 kênh cơ bản: [6 quân mình, 6 quân đối phương, lặp lại, halfmove clock]
+BASE_PLANES = 14
+# Thêm 6 kênh khi extended_state=True: 4 quyền nhập thành + 1 ô en passant
+# + 1 kênh side-to-move (dùng khi kênh 12 đang chứa repetition)
+EXTRA_PLANES = 6
+NUM_PLANES = BASE_PLANES + EXTRA_PLANES  # 20
+POLICY_SIZE = 8 * 8 * 73  # 4672
+
+
+def planes_count(extended: bool = False) -> int:
+    """Số kênh input cho một vị trí."""
+    return NUM_PLANES if extended else BASE_PLANES
+
+PIECE_TYPES = [
+    chess.PAWN, chess.KNIGHT, chess.BISHOP,
+    chess.ROOK, chess.QUEEN, chess.KING,
+]
+
+# 8 hướng cho nước kiểu hậu: (delta_file, delta_rank)
+DIRECTIONS = [
+    (0, 1), (0, -1), (1, 0), (-1, 0),
+    (1, 1), (1, -1), (-1, 1), (-1, -1),
+]
+# 8 hướng nước mã
+KNIGHT_DELTAS = [
+    (1, 2), (2, 1), (-1, 2), (-2, 1),
+    (1, -2), (2, -1), (-1, -2), (-2, -1),
+]
+UNDERPROMO_PIECES = [chess.ROOK, chess.BISHOP, chess.KNIGHT]
+
+
+# ---------------------------------------------------------------------------
+# Input: board -> planes
+# ---------------------------------------------------------------------------
+def encode_board(board: chess.Board, use_repetition: bool = False,
+                 extended: bool = False) -> np.ndarray:
+    """Một vị trí -> mảng (K, 8, 8), luôn theo góc nhìn của bên đang đi.
+
+    `extended=True` thêm 4 kênh quyền nhập thành và 1 kênh ô en passant.
+    Nếu không, với history=1 mạng không thể biết các thông tin luật này.
+    """
+    planes = np.zeros((planes_count(extended), 8, 8), dtype=np.float32)
+    own, opp = board.turn, not board.turn
+
+    for idx, pt in enumerate(PIECE_TYPES):
+        for sq in board.pieces(pt, own):
+            planes[idx, chess.square_rank(sq), chess.square_file(sq)] = 1.0
+        for sq in board.pieces(pt, opp):
+            planes[6 + idx, chess.square_rank(sq), chess.square_file(sq)] = 1.0
+
+    # Kênh 12: repetition nếu bật; nếu không thì chứa side-to-move.
+    # (Quân mình/đối phương đã theo góc nhìn người đi, nhưng policy output
+    #  dùng toạ độ tuyệt đối => mạng BẮT BUỘC phải biết bên nào đang đi.)
+    if use_repetition:
+        planes[12] = 1.0 if board.is_repetition(2) else 0.0
+    else:
+        planes[12] = 1.0 if board.turn == chess.WHITE else 0.0
+    # Kênh 13: quãng thời gian depuis nước bắt/quân (chu hoá)
+    planes[13] = min(board.halfmove_clock / 100.0, 1.0)
+
+    if extended:
+        planes[14] = float(board.has_kingside_castling_rights(chess.WHITE))
+        planes[15] = float(board.has_queenside_castling_rights(chess.WHITE))
+        planes[16] = float(board.has_kingside_castling_rights(chess.BLACK))
+        planes[17] = float(board.has_queenside_castling_rights(chess.BLACK))
+        if board.ep_square is not None:
+            planes[18, chess.square_rank(board.ep_square),
+                   chess.square_file(board.ep_square)] = 1.0
+        planes[19] = 1.0 if board.turn == chess.WHITE else 0.0
+    return planes
+
+
+def board_to_input(board: chess.Board, prev_planes: List[np.ndarray],
+                   history: int, use_repetition: bool = False,
+                   extended: bool = False) -> np.ndarray:
+    """Gồm `history` vị trí gần nhất -> (history*K, 8, 8)."""
+    current = encode_board(board, use_repetition, extended)
+    seq = prev_planes + [current]
+    seq = seq[-history:]
+    return np.concatenate(seq, axis=0)
+
+
+def next_prev_planes(prev_planes: List[np.ndarray], board: chess.Board,
+                     history: int, use_repetition: bool = False,
+                     extended: bool = False) -> List[np.ndarray]:
+    """Tính danh sách plane lịch sử cho node con (sau khi đi nước từ board)."""
+    if history <= 1:
+        return []
+    return (prev_planes + [encode_board(board, use_repetition, extended)])[-(history - 1):]
+
+
+# ---------------------------------------------------------------------------
+# Policy: move <-> index
+# ---------------------------------------------------------------------------
+def move_to_index(move: chess.Move, board: chess.Board) -> int:
+    """Ánh xạ một nước hợp lệ tới chỉ số [0, 4672)."""
+    from_sq = move.from_square
+    f, r = chess.square_file(from_sq), chess.square_rank(from_sq)
+    tf, tr = chess.square_file(move.to_square), chess.square_rank(move.to_square)
+    df, dr = tf - f, tr - r
+    promo = move.promotion
+    piece = board.piece_type_at(from_sq)
+    color = board.color_at(from_sq)
+
+    if promo is not None and promo != chess.QUEEN:
+        # Phong cấp dưới (rook / bishop / knight)
+        if color == chess.WHITE:
+            udir = {0: 1, 1: 2, -1: 0}[df]
+        else:
+            udir = {0: 1, -1: 2, 1: 0}[df]
+        pidx = UNDERPROMO_PIECES.index(promo)
+        plane = 64 + udir * 3 + pidx
+    else:
+        if (abs(df), abs(dr)) in ((1, 2), (2, 1)):
+            plane = 56 + KNIGHT_DELTAS.index((df, dr))
+        else:
+            d_idx = DIRECTIONS.index((_sign(df), _sign(dr)))
+            dist = max(abs(df), abs(dr))
+            plane = d_idx * 7 + (dist - 1)
+
+    assert 0 <= plane < 73, (move.uci(), plane)
+    return from_sq * 73 + plane
+
+
+def index_to_move(index: int, board: chess.Board) -> Optional[chess.Move]:
+    """Giải mã chỉ số thành nước hợp lệ, hoặc None nếu nước đó không hợp lệ."""
+    from_sq, plane = divmod(index, 73)
+    if board.piece_type_at(from_sq) is None:
+        return None
+    f, r = chess.square_file(from_sq), chess.square_rank(from_sq)
+    piece = board.piece_type_at(from_sq)
+    color = board.color_at(from_sq)
+
+    if plane < 56:  # nước kiểu hậu
+        d_idx, dist = divmod(plane, 7)
+        dist += 1
+        df, dr = DIRECTIONS[d_idx]
+        tf, tr = f + df * dist, r + dr * dist
+        promo = None
+        if piece == chess.PAWN and 0 <= tf < 8 and (
+            (color == chess.WHITE and tr == 7) or
+            (color == chess.BLACK and tr == 0)
+        ):
+            promo = chess.QUEEN
+    elif plane < 64:  # nước mã
+        df, dr = KNIGHT_DELTAS[plane - 56]
+        tf, tr = f + df, r + dr
+        promo = None
+    else:  # phong cấp dưới
+        if piece != chess.PAWN:
+            return None
+        udir, pidx = divmod(plane - 64, 3)
+        promo = UNDERPROMO_PIECES[pidx]
+        if udir == 0:
+            df = -1 if color == chess.WHITE else 1
+        elif udir == 2:
+            df = 1 if color == chess.WHITE else -1
+        else:
+            df = 0
+        dr = 1 if color == chess.WHITE else -1
+        tf, tr = f + df, r + dr
+
+    if not (0 <= tf < 8 and 0 <= tr < 8):
+        return None
+    move = chess.Move(from_sq, chess.square(tf, tr), promotion=promo)
+    return move if move in board.legal_moves else None
+
+
+def legal_policy_mask(board: chess.Board) -> Tuple[List[chess.Move], np.ndarray]:
+    """Trả về (danh sách nước hợp lệ, mask 4672 chiều)."""
+    moves = list(board.legal_moves)
+    mask = np.zeros(POLICY_SIZE, dtype=np.float32)
+    for move in moves:
+        mask[move_to_index(move, board)] = 1.0
+    return moves, mask
+
+
+def masked_softmax(logits: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Softmax với các nước không hợp lệ bị chặn (logit = -inf)."""
+    masked = np.where(mask > 0, logits, -1e9)
+    masked = masked - masked.max()
+    exps = np.exp(masked)
+    total = exps.sum()
+    if total <= 0:
+        return np.where(mask > 0, 1.0 / max(mask.sum(), 1), 0.0)
+    return exps / total
+
+
+def cheap_terminal_value(board: chess.Board, no_progress: int = 100) -> Optional[float]:
+    """Giá trị kết quả rẻ từ góc nhìn bên đang đi; None nếu chưa kết thúc.
+
+    `board.outcome()` quét toàn bộ lịch sử để kiểm tra lặp 5 lần -> rất chậm
+    khi gọi hàng ngàn lần trong MCTS. Ở đây chỉ kiểm tra chiếu / pat / thiếu
+    quân (đủ để self-play kết thúc ván).
+    """
+    if board.is_checkmate():
+        return -1.0  # bên đang đi bị chiếu -> thua
+    if board.is_stalemate() or board.is_insufficient_material():
+        return 0.0
+    if board.halfmove_clock >= no_progress:  # luật 50 nước / không tiến triển
+        return 0.0
+    return None
+
+
+def game_result_value(board: chess.Board) -> Optional[float]:
+    """Phiên bản đầy đủ (có lặp nước), dùng ở nơi không nhạy tốc độ."""
+    outcome = board.outcome(claim_draw=False)
+    if outcome is None:
+        return None
+    if outcome.winner is None:
+        return 0.0
+    return 1.0 if outcome.winner == board.turn else -1.0
+
+
+def _sign(x: int) -> int:
+    return (x > 0) - (x < 0)
