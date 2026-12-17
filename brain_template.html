@@ -60,6 +60,7 @@
           <option value="policy">Policy (nhanh)</option>
           <option value="16">MCTS 16 lượt</option>
           <option value="40">MCTS 40 lượt</option>
+          <option value="100">MCTS 100 lượt (chậm, chắc hơn)</option>
         </select>
       </label>
     </div>
@@ -507,6 +508,23 @@ function evalWhite(s){
   evalCache.set(key, w);
   return w;
 }
+/* Quân lực thực trên bàn (không phụ thuộc não): hiện cạnh thanh đánh giá
+   để biết khi nào value head đang nhận sai thế ("đánh giá sai"). */
+function materialWhite(s){
+  const VAL = {p:1, n:3, b:3, r:5, q:9, P:1, N:3, B:3, R:5, Q:9};
+  let d = 0;
+  for (const ch of s.b){
+    if (ch === '.') continue;
+    const v = VAL[ch] || 0;
+    d += (ch === ch.toUpperCase() ? v : -v);
+  }
+  return d; // >0 = Trắng hơn, <0 = Đen hơn
+}
+function materialText(){
+  const d = materialWhite(state);
+  if (d === 0) return 'quân lực cân bằng';
+  return 'quân lực: ' + (d > 0 ? 'Trắng' : 'Đen') + ' hơn ' + Math.abs(d);
+}
 function render(){
   const legal = legalMoves(state);
   const res = currentResult(legal);
@@ -536,8 +554,9 @@ function render(){
   if (L){
     const vw = evalWhite(state);
     evalFill.style.width = (((vw+1)/2)*100).toFixed(1) + '%';
-    evalLabel.textContent = 'Đánh giá (góc nhìn Trắng): ' + vw.toFixed(2) +
-      (vw > 0.15 ? ' — Trắng tốt hơn' : vw < -0.15 ? ' — Đen tốt hơn' : ' — cân bằng');
+    evalLabel.textContent = 'Não chấm (Trắng): ' + vw.toFixed(2) +
+      (vw > 0.15 ? ' — Trắng tốt hơn' : vw < -0.15 ? ' — Đen tốt hơn' : ' — cân bằng') +
+      ' | ' + materialText();
   } else {
     evalFill.style.width = '50%';
     evalLabel.textContent = 'Đánh giá: đang nạp não…';
