@@ -139,11 +139,14 @@ nước đầu, sau đó `τ = 0` (chọn nước thăm nhiều nhất).
 ## 6. Hàm loss
 
 ```
-L = CE(π_target, p_logits) + (z - v)²
+L = CE(π_target, p_logits) + (s·z - v)²
 ```
 
 - `π_target`: phân phối visit counts của MCTS.
 - `z`: kết quả ván (+1 thắng, -1 thua, 0 hoà), quy đổi theo bên đã đi nước đó.
+- `s = value_label_scale` (mặc định 0.9): **làm mềm nhãn value** khi tính loss
+  (áp cho cả buffer cũ lẫn mới). Tanh với nhãn ±1 bị đẩy bão hoà → mạng
+  "lúc nào cũng chấm mình thắng"; nhãn ±0.9 giữ gradient còn chỗ thở.
 - `v`: đầu ra value head.
 - Optimizer Adam, weight decay, learning rate giảm dần theo số iteration.
 
@@ -337,5 +340,29 @@ Sinh ra `brain.html` (~2,5 MB) chứa toàn bộ trọng số của checkpoint m
 (`checkpoints/best.pt`, gộp BatchNorm + lượng tử int16) cùng bộ luật cờ,
 MCTS và giao diện đấu cờ tự chứa. Mở file bằng trình duyệt là đấu ngay với
 AI, không cần PyTorch hay mạng. Huấn luyện thêm xong thì chạy lại lệnh trên
-để cập nhật. File `brain.html` đã được đưa vào `.gitignore` (file sinh ra,
-không commit).
+để cập nhật; sau đó `git add brain.html` → commit → push để bản trên GitHub
+cũng được cập nhật.
+
+## 15. Chẩn đoán độ tự tin của value head (`measure_value.py`)
+
+Vấn đề đã gặp: value head **bão hoà** — chấm ~±1 ở gần như mọi vị trí,
+thế khởi điểm cũng bị chấm gần như chắc thắng (+0,99 rồi −0,96 ở hai
+iteration khác nhau), khiến MCTS dẫn nước sai vì tin tưởng giả.
+
+```powershell
+python measure_value.py
+python measure_value.py --checkpoint checkpoints/iter_00150.pt
+```
+
+Báo cáo trên 3 loại dữ liệu (thế khởi điểm, ván do chính mạng tự chơi,
+ván đi ngẫu nhiên — OOD): giá trị trung bình, tỉ lệ bão hoà `|v|>0,9`,
+tỉ lệ thế cân bằng `|v|<0,2`, và tách theo bên đang đi.
+
+Chẩn đoán được dùng để đánh giá sửa chữa:
+
+- **`value_label_scale = 0.9`** (xem mục 6): làm mềm nhãn ±1 → ±0.9 ngay
+  lúc tính loss, chặn tanh bão hoà. Áp đồng nhất cho buffer cũ lẫn mới
+  nên không cần `--fresh-buffer` khi nâng cấp.
+- Mục tiêu hợp lý: thế khởi điểm gần 0 (cờ mới bắt đầu thì không bên
+  nào hơn), tỉ lệ `|v|>0,9` giảm rõ, vẫn giữ được tín hiệu thắng/thua
+  (không phải kéo mọi thứ về 0).

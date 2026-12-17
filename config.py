@@ -69,6 +69,9 @@ class Config:
                                     # (tăng đa dạng thế cờ -> nhiều ván phân định)
     discard_truncated: bool = True  # ván chạm max_plies bị cắt ngang -> bỏ dữ liệu,
                                     # không gán nhãn hoà (gán hoà làm value head học sai)
+    value_label_scale: float = 0.9  # làm mềm nhãn value: ±1 -> ±0.9 (tính lúc tính loss,
+                                    # áp cho cả buffer cũ). Tanh với nhãn ±1 bị đẩy bão
+                                    # hoà -> mạng "lúc nào cũng chấm mình thắng".
 
     # ---- Hệ thống --------------------------------------------------------
     device: str = "cpu"

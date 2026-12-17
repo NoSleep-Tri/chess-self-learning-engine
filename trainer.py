@@ -57,8 +57,12 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
 
             planes = torch.from_numpy(np.stack([e[0] for e in batch])).to(device)
             target_p = torch.from_numpy(np.stack([e[1] for e in batch])).to(device)
-            target_v = torch.tensor([e[2] for e in batch], dtype=torch.float32,
-                                   device=device)
+            # Làm mềm nhãn value (±1 -> ±value_label_scale) ngay lúc tính loss:
+            # áp đồng nhất cho buffer cũ lẫn mới, chặn tanh bão hoà -> giảm
+            # độ tự tin giả ("lúc nào cũng chấm mình thắng"). Hoà (0) giữ nguyên.
+            scale = float(getattr(config, "value_label_scale", 1.0))
+            target_v = torch.tensor([e[2] * scale for e in batch],
+                                    dtype=torch.float32, device=device)
 
             logits, value = model(planes)
             loss_policy = -(target_p * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
