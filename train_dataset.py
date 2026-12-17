@@ -271,6 +271,10 @@ def main() -> None:
                     help="nhân bản ví dụ quân lực (×N) để gradient value "
                          "không bị nhãn kết quả ván (±1, nhiều ván thắng "
                          "hết giờ) lấn át")
+    ap.add_argument("--material-only", action="store_true",
+                    help="train CHỈ trên dữ liệu quân lực (value head học "
+                         "thuần giá trị quân, không bị nhãn ván nhiễu kéo; "
+                         "dùng rồi chạy pha mixed để hồi phục policy)")
     ap.add_argument("--add-to-buffer", action="store_true",
                     help="nạp ví dụ dataset vào replay buffer của checkpoint")
     args = ap.parse_args()
@@ -303,9 +307,16 @@ def main() -> None:
     print(" ", fmt(evaluate(model, samples, config)))  # chỉ đánh giá data thật
 
     print(f"\n== Train {args.epochs} epoch, lr="
-          f"{args.lr or config.lr} ==")
-    train(model, samples + (synth if args.material > 0 else []),
-          config, args.epochs, args.lr or config.lr, args.batch_size)
+          f"{args.lr or config.lr}"
+          f"{', MATERIAL ONLY' if args.material_only else ''} ==")
+    if args.material_only:
+        if not synth:
+            raise SystemExit("--material-only can thi --material N")
+        train(model, synth, config, args.epochs,
+              args.lr or config.lr, args.batch_size)
+    else:
+        train(model, samples + synth, config, args.epochs,
+              args.lr or config.lr, args.batch_size)
 
     print("\n== Sau khi train (data thật; value trên vị trí quân lực ở "
           "diag_material.py) ==")
