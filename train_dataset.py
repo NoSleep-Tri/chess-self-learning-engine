@@ -120,7 +120,9 @@ def generate_material(fens: list, config, n: int, seed: int = 0) -> list:
         # không cập nhật castling_rights -> sai luật nếu giữ nguyên)
         b.castling_rights = 0
         b.ep_square = None
-        if b.status() != chess.Status.EMPTY:
+        # status() == 0 nghĩa là vị trí hợp lệ (EMPTY = 2048 là cờ sai chứ
+        # KHÔNG phải "OK" — so sánh != EMPTY sẽ loại hết, chừng nào bắt 0)
+        if int(b.status()) != 0:
             continue
         if b.is_game_over():
             continue
