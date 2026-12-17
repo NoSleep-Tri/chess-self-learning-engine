@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Não AI cờ vua — chơi ngay trong HTML</title>
+<style>
+  * { box-sizing: border-box; }
+  body { background:#1e1e24; color:#eee; font-family:system-ui,"Segoe UI",sans-serif; margin:22px; }
+  h1 { font-size:21px; margin:0 0 4px; }
+  .sub { color:#9a9aa5; font-size:13px; margin-bottom:14px; }
+  .wrap { display:flex; gap:26px; align-items:flex-start; flex-wrap:wrap; }
+  .board { width:min(480px,92vw); aspect-ratio:1; display:grid; grid-template-columns:repeat(8,1fr);
+           border:4px solid #555; border-radius:4px; overflow:hidden; }
+  .sq { border:0; padding:0; display:flex; align-items:center; justify-content:center;
+        font-size:clamp(24px,6vw,44px); line-height:1; cursor:pointer; position:relative; }
+  .dark { background:#769656; } .light { background:#eeeed2; }
+  .sq.last { box-shadow:inset 0 0 0 5px rgba(255,215,0,.8); }
+  .sq.sel  { box-shadow:inset 0 0 0 5px rgba(30,140,255,.9); }
+  .sq.hint::after { content:""; width:26%; height:26%; border-radius:50%;
+                    background:rgba(20,60,20,.45); position:absolute; }
+  .sq.check { box-shadow:inset 0 0 0 6px rgba(255,40,40,.95); }
+  .pw { color:#fff; text-shadow:0 1px 2px #000,0 0 3px #000; pointer-events:none; }
+  .pb { color:#141414; text-shadow:0 1px 1px #fff,0 0 2px #fff; pointer-events:none; }
+  .panel { width:min(360px,92vw); }
+  .panel select, .panel button { font-size:15px; padding:7px 11px; margin:0 6px 8px 0;
+        background:#2c2c34; color:#eee; border:1px solid #555; border-radius:6px; cursor:pointer; }
+  .panel button:hover { background:#3a3a44; }
+  #status { font-size:16px; margin:8px 0; min-height:22px; }
+  #status b { color:#7ee787; }
+  .eval-track { height:14px; background:#333; border:1px solid #555; border-radius:7px; overflow:hidden; }
+  #evalFill { height:100%; background:#e8e8e8; width:50%; transition:width .3s; }
+  #evalLabel { font-size:13px; color:#bbb; margin:4px 0 10px; }
+  #promoBox { display:none; margin:6px 0 10px; }
+  #promoBox button { font-size:26px; padding:4px 10px; }
+  #moves { height:240px; overflow:auto; background:#26262c; border:1px solid #444;
+           border-radius:6px; padding:8px; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+  .small { color:#8b8b96; font-size:12.5px; margin-top:10px; line-height:1.5; }
+</style>
+</head>
+<body>
+<h1>♞ Não AI cờ vua — mở lên là đấu ngay</h1>
+<div class="sub" id="modelInfo">Đang tải trọng số…</div>
+<div class="wrap">
+  <div class="board" id="board"></div>
+  <div class="panel">
+    <div id="status">Đang khởi tạo…</div>
+    <div class="eval-track"><div id="evalFill"></div></div>
+    <div id="evalLabel">Đánh giá: —</div>
+    <div>
+      <label>Bạn cầm:
+        <select id="colorSel"><option value="white">Trắng</option><option value="black">Đen</option></select>
+      </label>
+      <label>AI:
+        <select id="modeSel">
+          <option value="policy">Policy (nhanh)</option>
+          <option value="16">MCTS 16 lượt</option>
+          <option value="40">MCTS 40 lượt</option>
+        </select>
+      </label>
+    </div>
+    <div>
+      <button id="newBtn">♟ Ván mới</button>
+      <button id="undoBtn">↩ Hoàn nước</button>
+    </div>
+    <div id="promoBox">Phong tốt thành:
+      <button data-p="q">♕</button><button data-p="r">♖</button><button data-p="b">♗</button><button data-p="n">♘</button>
+    </div>
+    <div id="moves"></div>
+    <div class="small">File HTML duy nhất: trọng số mạng neural (gộp BatchNorm, lượng tử int16) +
+      bộ luật cờ và MCTS tự chứa, không cần mạng/PyTorch. Đổi checkpoint thì chạy lại
+      <code>python export_html.py</code>.</div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const MODEL = __MODEL_JSON__;
+const META = MODEL.meta;
+const PLANES = META.planes, CH = META.channels, BLOCKS = META.blocks;
+
+/* ============ Nạp trọng số (int16 -> float32, bias float32) ============ */
+function b64bytes(s){ const bin = atob(s), a = new Uint8Array(bin.length);
+  for (let i=0;i<bin.length;i++) a[i] = bin.charCodeAt(i); return a; }
+function dequant(o){ const bytes = b64bytes(o.b64);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const n = bytes.length/2, out = new Float32Array(n);
+  for (let i=0;i<n;i++) out[i] = dv.getInt16(i*2, true) * o.scale; return out; }
+function f32(b64){ const bytes = b64bytes(b64);
+  return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength/4); }
+function prep(o){ return { w: dequant(o.w), b: f32(o.b) }; }
+const L = {
+  input: prep(MODEL.input),
+  blocks: MODEL.blocks.map(x => ({ c1: prep(x.c1), c2: prep(x.c2) })),
+  polConv: prep(MODEL.polConv), polLin: prep(MODEL.polLin),
+  valConv: prep(MODEL.valConv), valLin1: prep(MODEL.valLin1), valLin2: prep(MODEL.valLin2),
+};
+
+/* ============ Suy luận mạng (khớp PyTorch: conv3x3 pad1, ReLU, residual) ============ */
+function conv3(inp, cin, layer, cout){
+  const pad = new Float32Array(cin*100);
+  for (let ic=0; ic<cin; ic++){ const ib=ic*64, pb=ic*100;
+    for (let y=0;y<8;y++){ const r0=ib+y*8, r1=pb+(y+1)*10+1;
+      for (let x=0;x<8;x++) pad[r1+x] = inp[r0+x]; } }
+  const out = new Float32Array(cout*64), W = layer.w, B = layer.b;
+  for (let oc=0; oc<cout; oc++){
+    const ob = oc*64; for (let p=0;p<64;p++) out[ob+p] = B[oc];
+    for (let ic=0; ic<cin; ic++){
+      const ib = ic*100, wb = (oc*cin+ic)*9;
+      for (let k=0;k<9;k++){
+        const w = W[wb+k]; if (w === 0) continue;
+        const dy = (k/3)|0, dx = k%3;
+        for (let y=0;y<8;y++){
+          const orow = ob+y*8, irow = ib+(y+dy)*10+dx;
+          for (let x=0;x<8;x++) out[orow+x] += w * pad[irow+x];
+        }
+      }
+    }
+  }
+  return out;
+}
+function conv1(inp, cin, layer, cout){
+  const out = new Float32Array(cout*64), W = layer.w, B = layer.b;
+  for (let oc=0; oc<cout; oc++){
+    const ob = oc*64; for (let p=0;p<64;p++) out[ob+p] = B[oc];
+    for (let ic=0; ic<cin; ic++){
+      const w = W[oc*cin+ic]; if (w === 0) continue;
+      const ib = ic*64;
+      for (let p=0;p<64;p++) out[ob+p] += w * inp[ib+p];
+    }
+  }
+  return out;
+}
+function relu(a){ for (let i=0;i<a.length;i++) if (a[i]<0) a[i]=0; return a; }
+function reluAdd(a, b){ const o = new Float32Array(a.length);
+  for (let i=0;i<a.length;i++){ const v = a[i]+b[i]; o[i] = v>0 ? v : 0; } return o; }
+function linear(inp, layer, outN, inN){
+  const out = new Float32Array(outN), W = layer.w, B = layer.b;
+  for (let o=0;o<outN;o++){
+    let s = B[o]; const wb = o*inN;
+    for (let i=0;i<inN;i++) s += W[wb+i]*inp[i];
+    out[o] = s;
+  }
+  return out;
+}
+function forward(planes){
+  let x = relu(conv3(planes, PLANES, L.input, CH));
+  for (const bl of L.blocks){
+    const y = relu(conv3(x, CH, bl.c1, CH));
+    const z = conv3(y, CH, bl.c2, CH);
+    x = reluAdd(z, x);
+  }
+  const pol = relu(conv1(x, CH, L.polConv, 2));
+  const logits = linear(pol, L.polLin, 4672, 128);
+  let v = relu(conv1(x, CH, L.valConv, 1));
+  v = relu(linear(v, L.valLin1, CH, 64));
+  const value = Math.tanh(linear(v, L.valLin2, 1, CH)[0]);
+  return { logits, value };
+}
+
+/* ============ Luật cờ (tự chứa) ============ */
+const KNIGHT_D = [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]];
+const KING_D = [[0,1],[0,-1],[1,0],[-1,0],[1,1],[1,-1],[-1,1],[-1,-1]];
+const inB = (f,r) => f>=0 && f<8 && r>=0 && r<8;
+const isUp = ch => ch >= 'A' && ch <= 'Z';
+const fileOf = sq => sq % 8, rankOf = sq => (sq/8)|0;
+const sqName = sq => "abcdefgh"[fileOf(sq)] + (rankOf(sq)+1);
+const moveUci = m => sqName(m.from) + sqName(m.to) + (m.promo || "");
+
+function startState(){
+  return parseFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+}
+function parseFen(fen){
+  const parts = fen.trim().split(/\s+/);
+  const b = new Array(64).fill('.');
+  parts[0].split('/').forEach((row, i) => {
+    const rank = 7-i; let file = 0;
+    for (const ch of row){
+      if (ch >= '1' && ch <= '8') file += (+ch);
+      else { b[rank*8+file] = ch; file++; }
+    }
+  });
+  let ep = -1;
+  if (parts[3] && parts[3] !== '-')
+    ep = "abcdefgh".indexOf(parts[3][0]) + (+parts[3][1]-1)*8;
+  return { b, turn: parts[1] === 'b' ? 'b' : 'w',
+           castle: (parts[2] && parts[2] !== '-') ? parts[2] : "",
+           ep, half: parts[4] ? (+parts[4]) : 0 };
+}
+function cloneState(s){ return { b: s.b.slice(), turn: s.turn, castle: s.castle, ep: s.ep, half: s.half }; }
+function stateKey(s){ return s.b.join('') + s.turn + s.castle + s.ep; }
+function findKing(bd, white){
+  const k = white ? 'K' : 'k';
+  for (let i=0;i<64;i++) if (bd[i] === k) return i;
+  return -1;
+}
+function isAttacked(bd, sq, byWhite){
+  const f = fileOf(sq), r = rankOf(sq);
+  const pawnRow = byWhite ? r-1 : r+1;
+  const pawn = byWhite ? 'P' : 'p';
+  for (const df of [-1,1]) if (inB(f+df, pawnRow) && bd[pawnRow*8+f+df] === pawn) return true;
+  const knight = byWhite ? 'N' : 'n';
+  for (const [df,dr] of KNIGHT_D) if (inB(f+df,r+dr) && bd[(r+dr)*8+f+df] === knight) return true;
+  const king = byWhite ? 'K' : 'k';
+  for (const [df,dr] of KING_D) if (inB(f+df,r+dr) && bd[(r+dr)*8+f+df] === king) return true;
+  const slide = (dirs, types) => {
+    for (const [df,dr] of dirs){
+      let nf=f+df, nr=r+dr;
+      while (inB(nf,nr)){
+        const p = bd[nr*8+nf];
+        if (p !== '.') { if (types.includes(p)) return true; break; }
+        nf+=df; nr+=dr;
+      }
+    }
+    return false;
+  };
+  if (slide([[0,1],[0,-1],[1,0],[-1,0]], byWhite ? 'RQ' : 'rq')) return true;
+  if (slide([[1,1],[1,-1],[-1,1],[-1,-1]], byWhite ? 'BQ' : 'bq')) return true;
+  return false;
+}
+function inCheck(s){
+  const white = s.turn === 'w';
+  const ksq = findKing(s.b, white);
+  return ksq >= 0 && isAttacked(s.b, ksq, !white);
+}
+function genPseudo(s){
+  const moves = [], bd = s.b, white = s.turn === 'w';
+  const own = ch => ch !== '.' && (isUp(ch) === white);
+  const enemy = ch => ch !== '.' && (isUp(ch) !== white);
+  const add = (from,to,extra) => moves.push(Object.assign(
+    { from, to, promo:"", double:false, epCapture:false, castle:null }, extra || {}));
+  for (let sq=0; sq<64; sq++){
+    const p = bd[sq]; if (!own(p)) continue;
+    const f = fileOf(sq), r = rankOf(sq), t = p.toUpperCase();
+    if (t === 'P'){
+      const dir = white ? 1 : -1, startRank = white ? 1 : 6, promoRank = white ? 7 : 0;
+      const one = sq + dir*8;
+      if (bd[one] === '.'){
+        if (rankOf(one) === promoRank) for (const pr of ['q','r','b','n']) add(sq, one, {promo:pr});
+        else add(sq, one);
+        const two = sq + dir*16;
+        if (r === startRank && bd[two] === '.') add(sq, two, {double:true});
+      }
+      for (const df of [-1,1]){
+        if (!inB(f+df, r+dir)) continue;
+        const to = (r+dir)*8 + (f+df);
+        if (enemy(bd[to])){
+          if (rankOf(to) === promoRank) for (const pr of ['q','r','b','n']) add(sq, to, {promo:pr});
+          else add(sq, to);
+        } else if (to === s.ep) add(sq, to, {epCapture:true});
+      }
+    } else if (t === 'N' || t === 'K'){
+      const deltas = t === 'N' ? KNIGHT_D : KING_D;
+      for (const [df,dr] of deltas){
+        if (!inB(f+df,r+dr)) continue;
+        const to = (r+dr)*8+(f+df);
+        if (!own(bd[to])) add(sq, to);
+      }
+      if (t === 'K'){
+        const home = white ? 0 : 56, enemyWhite = !white;
+        const e = home+4;
+        if (s.castle.includes(white?'K':'k') && bd[home+7] === (white?'R':'r')
+            && bd[home+5]==='.' && bd[home+6]==='.'
+            && !isAttacked(bd,e,enemyWhite) && !isAttacked(bd,home+5,enemyWhite)
+            && !isAttacked(bd,home+6,enemyWhite))
+          add(e, home+6, {castle:'K'});
+        if (s.castle.includes(white?'Q':'q') && bd[home] === (white?'R':'r')
+            && bd[home+3]==='.' && bd[home+2]==='.' && bd[home+1]==='.'
+            && !isAttacked(bd,e,enemyWhite) && !isAttacked(bd,home+3,enemyWhite)
+            && !isAttacked(bd,home+2,enemyWhite))
+          add(e, home+2, {castle:'Q'});
+      }
+    } else {
+      const dirs = t === 'B' ? KING_D.slice(4) : t === 'R' ? KING_D.slice(0,4) : KING_D;
+      for (const [df,dr] of dirs){
+        let nf=f+df, nr=r+dr;
+        while (inB(nf,nr)){
+          const to = nr*8+nf;
+          if (own(bd[to])) break;
+          add(sq, to);
+          if (enemy(bd[to])) break;
+          nf+=df; nr+=dr;
+        }
+      }
+    }
+  }
+  return moves;
+}
+function dropRights(rights, chars){
+  return rights.split('').filter(c => !chars.includes(c)).join('');
+}
+function applyMove(s, m){
+  const bd = s.b.slice(), white = s.turn === 'w';
+  const moving = bd[m.from];
+  let rights = s.castle;
+  let captured = bd[m.to];
+  if (m.epCapture){
+    const csq = m.to + (white ? -8 : 8);
+    captured = bd[csq]; bd[csq] = '.';
+  }
+  bd[m.from] = '.';
+  bd[m.to] = m.promo ? (white ? m.promo.toUpperCase() : m.promo) : moving;
+  if (m.castle){
+    const home = white ? 0 : 56;
+    if (m.castle === 'K'){ bd[home+5] = bd[home+7]; bd[home+7] = '.'; }
+    else { bd[home+3] = bd[home]; bd[home] = '.'; }
+  }
+  if (moving === 'K') rights = dropRights(rights, 'KQ');
+  if (moving === 'k') rights = dropRights(rights, 'kq');
+  if (m.from === 7) rights = dropRights(rights, 'K');
+  if (m.from === 0) rights = dropRights(rights, 'Q');
+  if (m.from === 63) rights = dropRights(rights, 'k');
+  if (m.from === 56) rights = dropRights(rights, 'q');
+  if (captured === 'R'){ if (m.to === 7) rights = dropRights(rights,'K'); if (m.to === 0) rights = dropRights(rights,'Q'); }
+  if (captured === 'r'){ if (m.to === 63) rights = dropRights(rights,'k'); if (m.to === 56) rights = dropRights(rights,'q'); }
+  const isPawn = moving === 'P' || moving === 'p';
+  return { b: bd, turn: white ? 'b' : 'w', castle: rights,
+           ep: m.double ? (m.from+m.to)/2 : -1,
+           half: (isPawn || captured !== '.') ? 0 : s.half+1 };
+}
+function legalMoves(s){
+  const white = s.turn === 'w', out = [];
+  for (const m of genPseudo(s)){
+    const after = applyMove(s, m);
+    const ksq = findKing(after.b, white);
+    if (ksq >= 0 && !isAttacked(after.b, ksq, !white)) out.push(m);
+  }
+  return out;
+}
+function insufficientMaterial(bd){
+  const pieces = [];
+  for (let i=0;i<64;i++){ const p = bd[i];
+    if (p !== '.' && p !== 'K' && p !== 'k') pieces.push([p,i]); }
+  if (pieces.length === 0) return true;
+  if (pieces.length === 1){
+    const t = pieces[0][0].toUpperCase();
+    return t === 'B' || t === 'N';
+  }
+  if (pieces.every(([p]) => p.toUpperCase() === 'B')){
+    const colors = new Set(pieces.map(([,sq]) => (fileOf(sq)+rankOf(sq)) % 2));
+    return colors.size === 1;
+  }
+  return false;
+}
+
+/* ============ Mã hoá thế cờ -> planes (khớp bản Python) ============ */
+function encode(s){
+  const planes = new Float32Array(PLANES*64);
+  const ownWhite = s.turn === 'w';
+  const order = "PNBRQK";
+  for (let sq=0; sq<64; sq++){
+    const p = s.b[sq]; if (p === '.') continue;
+    const mine = isUp(p) === ownWhite;
+    const idx = order.indexOf(p.toUpperCase());
+    planes[(mine ? idx : 6+idx)*64 + sq] = 1;
+  }
+  const fill = (ch, v) => { for (let i=0;i<64;i++) planes[ch*64+i] = v; };
+  const side = ownWhite ? 1 : 0;
+  fill(12, side);
+  fill(13, Math.min(s.half/100, 1));
+  if (META.extended){
+    fill(14, s.castle.includes('K') ? 1 : 0);
+    fill(15, s.castle.includes('Q') ? 1 : 0);
+    fill(16, s.castle.includes('k') ? 1 : 0);
+    fill(17, s.castle.includes('q') ? 1 : 0);
+    if (s.ep >= 0) planes[18*64 + s.ep] = 1;
+    fill(19, side);
+  }
+  return planes;
+}
+
+/* ============ Mã hoá nước đi (khớp 8x8x73 của Python) ============ */
+const DIRS8 = [[0,1],[0,-1],[1,0],[-1,0],[1,1],[1,-1],[-1,1],[-1,-1]];
+function sign(x){ return x > 0 ? 1 : x < 0 ? -1 : 0; }
+function moveToIndex(m, s){
+  const f = fileOf(m.from), r = rankOf(m.from);
+  const df = fileOf(m.to)-f, dr = rankOf(m.to)-r;
+  const piece = s.b[m.from], white = isUp(piece);
+  let plane;
+  if (m.promo && m.promo !== 'q'){
+    const udir = white ? (df===0?1 : df===1?2 : 0) : (df===0?1 : df===-1?2 : 0);
+    plane = 64 + udir*3 + ['r','b','n'].indexOf(m.promo);
+  } else if ((Math.abs(df)===1 && Math.abs(dr)===2) || (Math.abs(df)===2 && Math.abs(dr)===1)){
+    plane = 56 + KNIGHT_D.findIndex(([a,b]) => a===df && b===dr);
+  } else {
+    const di = DIRS8.findIndex(([a,b]) => a===sign(df) && b===sign(dr));
+    plane = di*7 + (Math.max(Math.abs(df), Math.abs(dr)) - 1);
+  }
+  return m.from*73 + plane;
+}
+
+/* ============ MCTS thu gọn cho trình duyệt ============ */
+function expandInfo(s){
+  const legal = legalMoves(s);
+  if (legal.length === 0) return { legal, terminal: inCheck(s) ? -1 : 0 };
+  if (s.half >= 100 || insufficientMaterial(s.b)) return { legal, terminal: 0 };
+  return { legal, terminal: null };
+}
+function mkNode(state, prior, move, parent){
+  return { state, prior, move, parent, children: [], N: 0, W: 0,
+           term: undefined, legal: null };
+}
+function nodeQ(n){ return n.N > 0 ? n.W/n.N : 0; }
+function runMcts(rootState, sims){
+  const root = mkNode(rootState, 0, null, null);
+  for (let i=0;i<sims;i++){
+    let node = root;
+    while (node.children.length > 0){
+      const sqrtN = Math.sqrt(Math.max(1, node.N));
+      let best = null, bestScore = -Infinity;
+      for (const ch of node.children){
+        const score = -nodeQ(ch) + 2.0 * ch.prior * sqrtN / (1 + ch.N);
+        if (score > bestScore){ bestScore = score; best = ch; }
+      }
+      node = best;
+    }
+    if (node.term === undefined){
+      const info = expandInfo(node.state);
+      node.legal = info.legal; node.term = info.terminal;
+    }
+    let value;
+    if (node.term !== null && node.term !== undefined){
+      value = node.term;
+    } else {
+      const fwd = forward(encode(node.state));
+      let mx = -Infinity;
+      const logits = node.legal.map(m => fwd.logits[moveToIndex(m, node.state)]);
+      for (const v of logits) if (v > mx) mx = v;
+      let sum = 0; const exps = logits.map(v => { const e = Math.exp(v-mx); sum += e; return e; });
+      node.legal.forEach((m, j) => {
+        node.children.push(mkNode(applyMove(node.state, m), exps[j]/sum, m, node));
+      });
+      value = fwd.value;
+    }
+    let v = value, cur = node;
+    while (cur){ cur.W += v; cur.N++; v = -v; cur = cur.parent; }
+  }
+  let best = null;
+  for (const ch of root.children) if (!best || ch.N > best.N) best = ch;
+  return best ? best.move : null;
+}
+function chooseAiMove(s){
+  const legal = legalMoves(s);
+  if (legal.length === 0) return null;
+  const mode = document.getElementById('modeSel').value;
+  if (mode === 'policy'){
+    const fwd = forward(encode(s));
+    let best = null, bestLogit = -Infinity;
+    for (const m of legal){
+      const v = fwd.logits[moveToIndex(m, s)];
+      if (v > bestLogit){ bestLogit = v; best = m; }
+    }
+    return best;
+  }
+  return runMcts(s, parseInt(mode, 10) || 16) || legal[0];
+}
+
+/* ============ Giao diện ============ */
+const GLYPH = { K:'♔',Q:'♕',R:'♖',B:'♗',N:'♘',P:'♙',k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟' };
+const boardEl = document.getElementById('board');
+const statusEl = document.getElementById('status');
+const movesEl = document.getElementById('moves');
+const evalFill = document.getElementById('evalFill');
+const evalLabel = document.getElementById('evalLabel');
+
+let state = startState();
+let humanWhite = true;
+let history = [cloneState(state)];
+let lastMove = null;
+let selected = -1;
+let selectedMoves = [];
+let aiThinking = false;
+let pendingPromo = null;
+const evalCache = new Map();
+
+const humanTurn = () => (humanWhite ? 'w' : 'b');
+function currentResult(legal){
+  if (legal.length === 0)
+    return inCheck(state) ? {over:true, text:'Chiếu hết! ' + (state.turn === 'w' ? 'Đen' : 'Trắng') + ' thắng.'}
+                          : {over:true, text:'Pat — hoà.'};
+  if (state.half >= 100) return {over:true, text:'Hoà theo luật 50 nước.'};
+  if (insufficientMaterial(state.b)) return {over:true, text:'Hoà do thiếu quân.'};
+  const key = stateKey(state);
+  const cnt = history.filter(h => stateKey(h) === key).length;
+  if (cnt >= 3) return {over:true, text:'Hoà do lặp lại thế cờ 3 lần.'};
+  return {over:false, text:''};
+}
+function evalWhite(s){
+  const key = stateKey(s) + '|' + s.half;
+  if (evalCache.has(key)) return evalCache.get(key);
+  const v = forward(encode(s)).value;
+  const w = s.turn === 'w' ? v : -v;
+  evalCache.set(key, w);
+  return w;
+}
+function render(){
+  const legal = legalMoves(state);
+  const res = currentResult(legal);
+  boardEl.innerHTML = '';
+  const ranks = humanWhite ? [7,6,5,4,3,2,1,0] : [0,1,2,3,4,5,6,7];
+  const files = humanWhite ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
+  const ksq = findKing(state.b, state.turn === 'w');
+  const kingBad = ksq >= 0 && inCheck(state);
+  for (const r of ranks) for (const f of files){
+    const sq = r*8+f;
+    const btn = document.createElement('button');
+    btn.className = 'sq ' + (((r+f)%2 === 0) ? 'dark' : 'light');
+    btn.dataset.sq = sq;
+    if (lastMove && (sq === lastMove.from || sq === lastMove.to)) btn.classList.add('last');
+    if (sq === selected) btn.classList.add('sel');
+    if (selected >= 0 && selectedMoves.some(m => m.to === sq)) btn.classList.add('hint');
+    if (kingBad && sq === ksq) btn.classList.add('check');
+    const p = state.b[sq];
+    if (p !== '.'){
+      const span = document.createElement('span');
+      span.textContent = GLYPH[p];
+      span.className = isUp(p) ? 'pw' : 'pb';
+      btn.appendChild(span);
+    }
+    boardEl.appendChild(btn);
+  }
+  const vw = evalWhite(state);
+  evalFill.style.width = (((vw+1)/2)*100).toFixed(1) + '%';
+  evalLabel.textContent = 'Đánh giá (góc nhìn Trắng): ' + vw.toFixed(2) +
+    (vw > 0.15 ? ' — Trắng tốt hơn' : vw < -0.15 ? ' — Đen tốt hơn' : ' — cân bằng');
+  movesEl.textContent = moveLog.join('  ');
+  movesEl.scrollTop = movesEl.scrollHeight;
+  if (res.over){ statusEl.innerHTML = '<b>Kết thúc:</b> ' + res.text; }
+  else if (aiThinking){ statusEl.innerHTML = 'AI đang suy nghĩ…'; }
+  else if (state.turn === humanTurn()){
+    statusEl.innerHTML = 'Lượt của bạn (<b>' + (humanWhite ? 'trắng' : 'đen') + '</b>): chạm quân rồi chạm ô đích.';
+  } else { statusEl.innerHTML = 'Lượt của AI…'; }
+  return res;
+}
+let moveLog = [];
+function doMove(m){
+  state = applyMove(state, m);
+  history.push(cloneState(state));
+  moveLog.push(moveUci(m));
+  lastMove = m; selected = -1; selectedMoves = []; pendingPromo = null;
+  document.getElementById('promoBox').style.display = 'none';
+  const res = render();
+  if (!res.over && state.turn !== humanTurn() && !aiThinking) scheduleAi();
+}
+function scheduleAi(){
+  aiThinking = true; render();
+  setTimeout(() => {
+    const m = chooseAiMove(state);
+    aiThinking = false;
+    if (m) doMove(m); else render();
+  }, 60);
+}
+boardEl.addEventListener('click', ev => {
+  const btn = ev.target.closest('[data-sq]');
+  if (!btn || aiThinking || pendingPromo) return;
+  if (state.turn !== humanTurn()) return;
+  const legal = legalMoves(state);
+  if (currentResult(legal).over) return;
+  const sq = +btn.dataset.sq;
+  if (selected >= 0){
+    const cand = selectedMoves.filter(m => m.to === sq);
+    if (cand.length > 1){ pendingPromo = cand; document.getElementById('promoBox').style.display = 'block'; return; }
+    if (cand.length === 1){ doMove(cand[0]); return; }
+  }
+  const p = state.b[sq];
+  if (p !== '.' && isUp(p) === humanWhite){
+    selected = sq;
+    selectedMoves = legal.filter(m => m.from === sq);
+  } else { selected = -1; selectedMoves = []; }
+  render();
+});
+document.getElementById('promoBox').addEventListener('click', ev => {
+  const b = ev.target.closest('[data-p]');
+  if (!b || !pendingPromo) return;
+  const m = pendingPromo.find(x => x.promo === b.dataset.p) || pendingPromo[0];
+  pendingPromo = null;
+  doMove(m);
+});
+document.getElementById('newBtn').addEventListener('click', () => {
+  humanWhite = document.getElementById('colorSel').value === 'white';
+  state = startState(); history = [cloneState(state)]; moveLog = [];
+  lastMove = null; selected = -1; selectedMoves = []; pendingPromo = null; aiThinking = false;
+  evalCache.clear();
+  document.getElementById('promoBox').style.display = 'none';
+  render();
+  if (state.turn !== humanTurn()) scheduleAi();
+});
+document.getElementById('undoBtn').addEventListener('click', () => {
+  if (aiThinking) return;
+  let popped = 0;
+  while (history.length > 1 && popped < 2){
+    history.pop(); moveLog.pop(); popped++;
+    state = cloneState(history[history.length-1]);
+    if (state.turn === humanTurn()) break;
+  }
+  selected = -1; selectedMoves = []; pendingPromo = null; lastMove = null;
+  document.getElementById('promoBox').style.display = 'none';
+  render();
+});
+
+/* Kiểm chứng số học với bản Python: window.__brainTest(fen) */
+window.__brainTest = function(fen){
+  const s = parseFen(fen);
+  const fwd = forward(encode(s));
+  const legal = legalMoves(s);
+  const scored = legal.map(m => ({ uci: moveUci(m), logit: fwd.logits[moveToIndex(m, s)] }));
+  scored.sort((a,b) => b.logit - a.logit);
+  return { value: fwd.value, top: scored.slice(0,5), legalCount: legal.length };
+};
+
+document.getElementById('modelInfo').textContent =
+  'Checkpoint iteration ' + META.iteration + ' | ' + CH + ' kênh × ' + BLOCKS + ' block | ' +
+  PLANES + ' planes | ' + META.params.toLocaleString() + ' tham số (gộp BatchNorm, lượng tử int16)';
+render();
+</script>
+</body>
+</html>

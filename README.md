@@ -326,3 +326,16 @@ Nếu dùng `extended_state=True`, input là 20 kênh và **phải huấn luyệ
 - Batch hoá MCTS (gọi mạng một lần cho nhiều leaf) → tăng tốc đáng kể.
 - Mặc định `extended_state=True` + `history ≥ 2` khi đã có đủ tài nguyên.
 - Đấu với engine bên ngoài qua UCI để đo trình độ thật.
+
+## 14. Gói bộ não AI thành 1 file HTML
+
+```powershell
+python export_html.py
+```
+
+Sinh ra `brain.html` (~2,5 MB) chứa toàn bộ trọng số của checkpoint mới nhất
+(`checkpoints/best.pt`, gộp BatchNorm + lượng tử int16) cùng bộ luật cờ,
+MCTS và giao diện đấu cờ tự chứa. Mở file bằng trình duyệt là đấu ngay với
+AI, không cần PyTorch hay mạng. Huấn luyện thêm xong thì chạy lại lệnh trên
+để cập nhật. File `brain.html` đã được đưa vào `.gitignore` (file sinh ra,
+không commit).
