@@ -123,7 +123,12 @@ def main() -> None:
         ckpt = resume_ckpt
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
-        buffer.data = deque(ckpt["buffer"], maxlen=config.replay_buffer_size)
+        if config.fresh_buffer:
+            buffer.data = deque(maxlen=config.replay_buffer_size)
+            log(f"Bỏ qua replay buffer cũ ({len(ckpt['buffer'])} examples), "
+                "bắt đầu buffer mới từ model hiện tại", config.log_file)
+        else:
+            buffer.data = deque(ckpt["buffer"], maxlen=config.replay_buffer_size)
         start_iteration = ckpt["iteration"] + 1
         if ckpt["extra"].get("best_state") is not None:
             best_state = ckpt["extra"]["best_state"]

@@ -226,6 +226,7 @@ Log vừa in ra màn hình vừa ghi vào `train.log`.
 | `opening_random_plies` | đi ngẫu nhiên N nước đầu ván self-play (đa dạng thế cờ) | 6 | 4–8 |
 | `discard_truncated` | bỏ dữ liệu ván bị cắt bởi `max_plies` (không gán hoà giả) | True | True |
 | `extended_state` | thêm kênh side-to-move, nhập thành, en passant | False | True (train lại từ đầu) |
+| `fresh_buffer` | khi resume bỏ buffer cũ, chỉ giữ weight | False | False (chỉ bật 1 lần để xả nhãn hoà giả) |
 
 Mẹo:
 - Để máy chạy hết công suất, tăng `num_threads` tới số core vật lý.
@@ -279,8 +280,11 @@ train: {'policy_loss': 7.89, 'value_loss': 0.10, 'total_loss': 7.99, 'steps': 13
   nhau. Cách xử lý đã mặc định trong code: `discard_truncated=True` (bỏ dữ
   liệu ván cắt ngang) và `opening_random_plies=6` (đi ngẫu nhiên 6 nước đầu).
   Kèm theo đó tăng `--num-simulations` và `--games-per-iteration`. Buffer đầy
-  (20.000) hoạt động FIFO: dữ liệu hoà cũ bị đẩy ra dần khi dữ liệu phân
-  định thắng/thua mới vào, không cần xoá tay.
+  xả theo FIFO rất chậm (chỉ ~150 examples/iteration khi đa số ván bị cắt
+  ngang và bị bỏ), nên dùng `--fresh-buffer` **một lần** khi resume: giữ
+  nguyên weight, bỏ toàn bộ buffer cũ mang nhãn hoà giả, chỉ học trên dữ
+  liệu phân định thắng/thua từ đó về sau. Các lần chạy sau bỏ cờ này và
+  kèm `--save-buffer` như thường.
 - **`avoid_repetition` có 3 lớp**: (1) cấm quay lại vị trí đã thấy (`_transposition_key`),
   (2) cấm hoàn tác nước mình ngay trước, (3) cấm đi lại cùng cặp ô `from→to`
   lần thứ 3 trở đi, và cấm quay lại cùng một *bố trí quân* (`board_fen`).

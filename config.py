@@ -57,6 +57,8 @@ class Config:
     save_every: int = 1             # lưu checkpoint mỗi N iteration
     save_buffer: bool = False       # có lưu replay buffer vào checkpoint không
                                     # (tắt để checkpoint nhỏ; bật để resume chính xác)
+    fresh_buffer: bool = False      # khi resume: bỏ replay buffer cũ trong checkpoint,
+                                    # chỉ giữ weight (xả dữ liệu nhãn hoà giả từ ván cắt ngang)
     max_snapshots: int = 5          # giữ tối đa N file iter_*.pt gần nhất (tránh đầy đĩa)
     min_free_mb: int = 1024         # bỏ qua best/snapshot nếu đĩa còn ít hơn ngưỡng này (MB)
     smoke_test: bool = False        # chạy 1 ván + 1 bước train rồi thoát
