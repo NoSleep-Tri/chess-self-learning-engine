@@ -16,7 +16,8 @@ from config import Config
 from network import ChessNet
 from mcts import run_mcts
 from chess_game import (cheap_terminal_value, move_to_index, index_to_move,
-                        POLICY_SIZE, encode_board, NUM_PLANES, BASE_PLANES)
+                        material_z, POLICY_SIZE, encode_board, NUM_PLANES,
+                        BASE_PLANES)
 from self_play import play_game
 
 torch.set_num_threads(2)
@@ -24,7 +25,7 @@ random.seed(7)
 np.random.seed(7)
 cfg = Config(num_simulations=4, num_blocks=2, num_channels=16,
              temp_moves=4, max_plies=80,
-             opening_random_plies=0, discard_truncated=False)
+             opening_random_plies=0, truncated_label="material")
 net = ChessNet(cfg)
 net.eval()
 
@@ -131,19 +132,32 @@ assert p2.shape == (BASE_PLANES, 8, 8)
 assert p2[12][0, 0] == 1.0                      # side-to-move in base mode
 print("5) State: side-to-move, 4 quyen nhap thanh, en passant -> dung")
 
-# ---- 6. Van cat boi max_plies thi bo du lieu; opening ngau nhien hop le ----
-cfg_cap = dataclasses.replace(cfg, max_plies=3, discard_truncated=True,
+# ---- 6. Van cat boi max_plies: discard van bo; material giu du lieu + nhan co y nghia ----
+cfg_cap = dataclasses.replace(cfg, max_plies=3, truncated_label="discard",
                               opening_random_plies=0)
 truncated, info_cap = play_game(net, cfg_cap)
 assert info_cap["reason"] == "MAX_PLIES" and truncated == [], info_cap
 
+cfg_mat = dataclasses.replace(cfg, max_plies=3, truncated_label="material",
+                              opening_random_plies=0)
+kept, info_mat = play_game(net, cfg_mat)
+assert info_mat["reason"] == "MAX_PLIES" and len(kept) > 0, info_mat
+for planes, policy, z_mat in kept:
+    assert abs(float(z_mat)) <= 1.0  # nhan material nam trong [-1, 1]
+# the khoi diem (quan luc can bang) -> nhan gan 0, khong phai hoa gia/-1
+b_start = chess.Board()
+assert abs(material_z(b_start)) < 1e-9
+b_win = chess.Board()
+b_win.remove_piece_at(chess.D1)   # Trang thieu hau -> z am (Den thang hon)
+assert material_z(b_win) < -0.5
+
 cfg_open = dataclasses.replace(cfg, max_plies=30, opening_random_plies=6,
-                               discard_truncated=False)
+                               truncated_label="material")
 ex_open, info_open = play_game(net, cfg_open)
 assert info_open["plies"] > 0
 for planes, policy, z in ex_open:
     assert planes.shape == (cfg.history * 14, 8, 8)
     assert abs(float(policy.sum()) - 1.0) < 1e-5
-print("6) Bo du lieu van bi cat ngang; opening ngau nhien van hop le")
+print("6) Van cat: discard bo du lieu; material giu du lieu + nhan can bang; opening ngau nhien hop le")
 
 print("TAT CA KIEM TRA LUAT DEU PASS")

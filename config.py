@@ -67,8 +67,13 @@ class Config:
                                     # (rút gọn của luật 50 nước=100 plies, chặn shuffle)
     opening_random_plies: int = 6   # đi ngẫu nhiên N nước đầu mỗi ván self-play
                                     # (tăng đa dạng thế cờ -> nhiều ván phân định)
-    discard_truncated: bool = True  # ván chạm max_plies bị cắt ngang -> bỏ dữ liệu,
-                                    # không gán nhãn hoà (gán hoà làm value head học sai)
+    discard_truncated: bool = True  # [deprecated] xem `truncated_label` bên dưới;
+                                    # giữ lại để load được checkpoint cũ
+    truncated_label: str = "material"  # nhãn cho ván chạm max_plies chưa phân định:
+                                    # "material" = chấm theo quân lực (mặc định, giữ
+                                    #   dữ liệu + tạo nhãn ~0 khi cân bằng -> hết
+                                    #   bệnh "lúc nào cũng chấm mình thắng")
+                                    # "draw" = gán hoà 0; "discard" = bỏ dữ liệu ván
     value_label_scale: float = 0.9  # làm mềm nhãn value: ±1 -> ±0.9 (tính lúc tính loss,
                                     # áp cho cả buffer cũ). Tanh với nhãn ±1 bị đẩy bão
                                     # hoà -> mạng "lúc nào cũng chấm mình thắng".

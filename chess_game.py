@@ -220,6 +220,29 @@ def cheap_terminal_value(board: chess.Board, no_progress: int = 100) -> Optional
     return None
 
 
+PIECE_VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3,
+                chess.ROOK: 5, chess.QUEEN: 9}
+
+
+def material_z(board: chess.Board) -> float:
+    """Nhãn value cho ván không phân định được (chạm `max_plies`).
+
+    Thay vì *bỏ* ván này (82% dữ liệu bị mất, value head chỉ thấy ±1 nên
+    "lúc nào cũng chấm mình thắng"), chấm theo quân lực đang có trên bàn:
+
+    - hai bên cân bằng -> z = 0 (hoà thật, không phải hoà giả)
+    - hơn 1 quân tượng/mã -> ±0.5, hơn 6 quân trở lên -> ±1 (chặn)
+
+    z theo góc nhìn Trắng (cùng quy ước với kết quả ván). Đây vẫn là dữ
+    liệu tự sinh từ self-play, không dùng kết quả ván ngoài.
+    """
+    diff = 0
+    for pt, val in PIECE_VALUES.items():
+        diff += val * (len(board.pieces(pt, chess.WHITE)) -
+                       len(board.pieces(pt, chess.BLACK)))
+    return max(-1.0, min(1.0, diff / 6.0))
+
+
 def game_result_value(board: chess.Board) -> Optional[float]:
     """Phiên bản đầy đủ (có lặp nước), dùng ở nơi không nhạy tốc độ."""
     outcome = board.outcome(claim_draw=False)

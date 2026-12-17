@@ -8,7 +8,8 @@ from collections import defaultdict
 import chess
 import numpy as np
 
-from chess_game import board_to_input, cheap_terminal_value, next_prev_planes
+from chess_game import (board_to_input, cheap_terminal_value,
+                        material_z, next_prev_planes)
 from mcts import run_mcts
 
 
@@ -177,19 +178,27 @@ def play_game(network, config):
         move_number += 1
 
     value = cheap_terminal_value(board, getattr(config, "no_progress_plies", 60))
+    mode = getattr(config, "truncated_label", "material")
     if value == -1.0:  # bên đang đi bị chiếu -> người kia thắng
         z = -1 if board.turn == chess.WHITE else 1
         reason = "CHECKMATE"
+    elif ended_by_cap and mode == "material" and value is None:
+        # Ván chạm max_plies mà chưa kết thúc thật: trước đây BỎ toàn bộ dữ
+        # liệu ván này (82% số ván!) nên value head chỉ thấy nhãn ±1 -> "lúc
+        # nào cũng chấm mình thắng". Nay chấm theo quân lực: cân bằng -> 0,
+        # hơn thua rõ -> ±(0..1). Vẫn là dữ liệu tự sinh từ self-play.
+        z = material_z(board)
+        reason = "MAX_PLIES"
     else:
         z = 0
         reason = ("REPETITION" if ended_by_repetition else
                   "NO_PROGRESS" if ended_by_fifty else
                   "MAX_PLIES" if ended_by_cap else "DRAW")
 
-    training = [(planes, policy, sign * z) for planes, policy, sign in examples]
-    # Ván bị cắt bởi max_plies chưa phân định thắng/thua: gán z=0 (hoà giả)
-    # khiến value head học "hầu như mọi thế đều hoà". Bỏ dữ liệu ván này.
-    if ended_by_cap and getattr(config, "discard_truncated", True):
-        training = []
+    if ended_by_cap and mode == "discard":
+        training = []  # hành vi cũ (discard_truncated): bỏ dữ liệu ván cắt
+    else:
+        training = [(planes, policy, sign * z)
+                    for planes, policy, sign in examples]
     info = {"plies": move_number, "result": z, "reason": reason}
     return training, info

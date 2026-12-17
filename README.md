@@ -227,7 +227,7 @@ Log vừa in ra màn hình vừa ghi vào `train.log`.
 | `detect_repetition` | kết thúc ván khi lặp theo FIDE | True | True |
 | `repetition_count` | số lần lặp để hoà (3 = FIDE, 5 = mở rộng) | 3 | 3–5 |
 | `opening_random_plies` | đi ngẫu nhiên N nước đầu ván self-play (đa dạng thế cờ) | 6 | 4–8 |
-| `discard_truncated` | bỏ dữ liệu ván bị cắt bởi `max_plies` (không gán hoà giả) | True | True |
+| `truncated_label` | nhãn cho ván chạm `max_plies` chưa phân định: `material` = chấm theo quân lực (giữ dữ liệu, nhãn cân bằng ~0), `draw` = gán hoà 0, `discard` = bỏ dữ liệu ván | material | material |
 | `extended_state` | thêm kênh side-to-move, nhập thành, en passant | False | True (train lại từ đầu) |
 | `fresh_buffer` | khi resume bỏ buffer cũ, chỉ giữ weight | False | False (chỉ bật 1 lần để xả nhãn hoà giả) |
 
@@ -280,14 +280,15 @@ train: {'policy_loss': 7.89, 'value_loss': 0.10, 'total_loss': 7.99, 'steps': 13
   ván chạm `max_plies` với `reason: MAX_PLIES`, `value_loss` về ~0.005. Nguyên
   nhân: ván bị cắt ngang bị gán nhãn hoà (`z=0`) nên value head học "gần như
   mọi thế đều hoà", còn cả hai ván mỗi iteration đều từ thế khởi điểm giống
-  nhau. Cách xử lý đã mặc định trong code: `discard_truncated=True` (bỏ dữ
-  liệu ván cắt ngang) và `opening_random_plies=6` (đi ngẫu nhiên 6 nước đầu).
-  Kèm theo đó tăng `--num-simulations` và `--games-per-iteration`. Buffer đầy
-  xả theo FIFO rất chậm (chỉ ~150 examples/iteration khi đa số ván bị cắt
-  ngang và bị bỏ), nên dùng `--fresh-buffer` **một lần** khi resume: giữ
-  nguyên weight, bỏ toàn bộ buffer cũ mang nhãn hoà giả, chỉ học trên dữ
-  liệu phân định thắng/thua từ đó về sau. Các lần chạy sau bỏ cờ này và
-  kèm `--save-buffer` như thường.
+  nhau. **Bệnh lịch sử**: khi `discard_truncated=True` (hành vi `truncated_label="discard"`),
+  ván cắt bị bỏ khiến ~82% dữ liệu mất đi và value head chỉ học nhãn ±1 →
+  cực trị hoá ("lúc nào cũng chấm mình thắng"). Mặc định nay là
+  `truncated_label="material"`: ván hết nước mà quân lực cân bằng nhận nhãn
+  ~0 (hoà thật), hơn thua rõ nhận ±(0..1) — dữ liệu được giữ và phân phối
+  nhãn có cả 0 lẫn ±1. Kèm theo đó `value_label_scale=0.9` làm mềm nhãn khi
+  tính loss (mục 6), và `opening_random_plies` tạo đa dạng thế cờ. Buffer đầy
+  xả theo FIFO, dùng `--fresh-buffer` **một lần** nếu buffer cũ đã bị nhiễm
+  nhãn xấu; các lần chạy sau bỏ cờ này và kèm `--save-buffer` như thường.
 - **`avoid_repetition` có 3 lớp**: (1) cấm quay lại vị trí đã thấy (`_transposition_key`),
   (2) cấm hoàn tác nước mình ngay trước, (3) cấm đi lại cùng cặp ô `from→to`
   lần thứ 3 trở đi, và cấm quay lại cùng một *bố trí quân* (`board_fen`).
@@ -363,6 +364,10 @@ Chẩn đoán được dùng để đánh giá sửa chữa:
 - **`value_label_scale = 0.9`** (xem mục 6): làm mềm nhãn ±1 → ±0.9 ngay
   lúc tính loss, chặn tanh bão hoà. Áp đồng nhất cho buffer cũ lẫn mới
   nên không cần `--fresh-buffer` khi nâng cấp.
+- **`truncated_label = "material"`** (mục 11): thống kê log cho thấy 82%
+  ván self-play chạm `max_plies` bị *bỏ* (0 ván kết thúc bằng lặp/pat/hoà
+  tự nhiên) → value head chỉ thấy nhãn ±1, không bao giờ thấy nhãn 0.
+  Nay ván cắt được chấm theo quân lực: cân bằng → 0, hơn thua rõ → ±.
 - Mục tiêu hợp lý: thế khởi điểm gần 0 (cờ mới bắt đầu thì không bên
   nào hơn), tỉ lệ `|v|>0,9` giảm rõ, vẫn giữ được tín hiệu thắng/thua
   (không phải kéo mọi thứ về 0).
