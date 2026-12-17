@@ -77,6 +77,7 @@
   </div>
 </div>
 
+<noscript><p style="color:#f66;font-size:16px">Trình duyệt đang tắt JavaScript — não AI cần JavaScript. Hãy bật JS hoặc mở file bằng Chrome.</p></noscript>
 <script>
 "use strict";
 const MODEL = __MODEL_JSON__;
@@ -87,18 +88,27 @@ const PLANES = META.planes, CH = META.channels, BLOCKS = META.blocks;
 function b64bytes(s){ const bin = atob(s), a = new Uint8Array(bin.length);
   for (let i=0;i<bin.length;i++) a[i] = bin.charCodeAt(i); return a; }
 function dequant(o){ const bytes = b64bytes(o.b64);
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const n = bytes.length/2, out = new Float32Array(n);
-  for (let i=0;i<n;i++) out[i] = dv.getInt16(i*2, true) * o.scale; return out; }
+  const i16 = new Int16Array(bytes.buffer, bytes.byteOffset, n);
+  for (let i=0;i<n;i++) out[i] = i16[i] * o.scale; return out; }
 function f32(b64){ const bytes = b64bytes(b64);
   return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength/4); }
 function prep(o){ return { w: dequant(o.w), b: f32(o.b) }; }
-const L = {
-  input: prep(MODEL.input),
-  blocks: MODEL.blocks.map(x => ({ c1: prep(x.c1), c2: prep(x.c2) })),
-  polConv: prep(MODEL.polConv), polLin: prep(MODEL.polLin),
-  valConv: prep(MODEL.valConv), valLin1: prep(MODEL.valLin1), valLin2: prep(MODEL.valLin2),
-};
+let L = null;
+window.__brainReady = false;
+const tick = () => new Promise(r => setTimeout(r, 0));
+async function loadWeights(){
+  const input = prep(MODEL.input); await tick();
+  const blocks = [];
+  for (const x of MODEL.blocks){ blocks.push({ c1: prep(x.c1), c2: prep(x.c2) }); await tick(); }
+  const polConv = prep(MODEL.polConv); await tick();
+  const polLin = prep(MODEL.polLin); await tick();
+  const valConv = prep(MODEL.valConv); await tick();
+  const valLin1 = prep(MODEL.valLin1); await tick();
+  const valLin2 = prep(MODEL.valLin2); await tick();
+  L = { input, blocks, polConv, polLin, valConv, valLin1, valLin2 };
+  window.__brainReady = true;
+}
 
 /* ============ Suy luận mạng (khớp PyTorch: conv3x3 pad1, ReLU, residual) ============ */
 function conv3(inp, cin, layer, cout){
@@ -523,10 +533,15 @@ function render(){
     }
     boardEl.appendChild(btn);
   }
-  const vw = evalWhite(state);
-  evalFill.style.width = (((vw+1)/2)*100).toFixed(1) + '%';
-  evalLabel.textContent = 'Đánh giá (góc nhìn Trắng): ' + vw.toFixed(2) +
-    (vw > 0.15 ? ' — Trắng tốt hơn' : vw < -0.15 ? ' — Đen tốt hơn' : ' — cân bằng');
+  if (L){
+    const vw = evalWhite(state);
+    evalFill.style.width = (((vw+1)/2)*100).toFixed(1) + '%';
+    evalLabel.textContent = 'Đánh giá (góc nhìn Trắng): ' + vw.toFixed(2) +
+      (vw > 0.15 ? ' — Trắng tốt hơn' : vw < -0.15 ? ' — Đen tốt hơn' : ' — cân bằng');
+  } else {
+    evalFill.style.width = '50%';
+    evalLabel.textContent = 'Đánh giá: đang nạp não…';
+  }
   movesEl.textContent = moveLog.join('  ');
   movesEl.scrollTop = movesEl.scrollHeight;
   if (res.over){ statusEl.innerHTML = '<b>Kết thúc:</b> ' + res.text; }
@@ -547,6 +562,7 @@ function doMove(m){
   if (!res.over && state.turn !== humanTurn() && !aiThinking) scheduleAi();
 }
 function scheduleAi(){
+  if (!L) return;
   aiThinking = true; render();
   setTimeout(() => {
     const m = chooseAiMove(state);
@@ -556,7 +572,7 @@ function scheduleAi(){
 }
 boardEl.addEventListener('click', ev => {
   const btn = ev.target.closest('[data-sq]');
-  if (!btn || aiThinking || pendingPromo) return;
+  if (!btn || aiThinking || pendingPromo || !L) return;
   if (state.turn !== humanTurn()) return;
   const legal = legalMoves(state);
   if (currentResult(legal).over) return;
@@ -604,6 +620,7 @@ document.getElementById('undoBtn').addEventListener('click', () => {
 
 /* Kiểm chứng số học với bản Python: window.__brainTest(fen) */
 window.__brainTest = function(fen){
+  if (!L) return { error: 'weights not loaded yet' };
   const s = parseFen(fen);
   const fwd = forward(encode(s));
   const legal = legalMoves(s);
@@ -612,10 +629,21 @@ window.__brainTest = function(fen){
   return { value: fwd.value, top: scored.slice(0,5), legalCount: legal.length };
 };
 
-document.getElementById('modelInfo').textContent =
-  'Checkpoint iteration ' + META.iteration + ' | ' + CH + ' kênh × ' + BLOCKS + ' block | ' +
-  PLANES + ' planes | ' + META.params.toLocaleString() + ' tham số (gộp BatchNorm, lượng tử int16)';
+/* Vẽ bàn cờ ngay (không cần trọng số), rồi mới nạp não theo từng lát cắt
+   để máy yếu/trình duyệt điện thoại không bị treo khi giải nén ~1 triệu tham số. */
+document.getElementById('modelInfo').textContent = 'Đang nạp trọng số…';
 render();
+loadWeights().then(() => {
+  document.getElementById('modelInfo').textContent =
+    'Checkpoint iteration ' + META.iteration + ' | ' + CH + ' kênh × ' + BLOCKS + ' block | ' +
+    PLANES + ' planes | ' + META.params.toLocaleString() + ' tham số (gộp BatchNorm, lượng tử int16)';
+  render();
+  if (state.turn !== humanTurn()) scheduleAi();
+}).catch(err => {
+  document.getElementById('modelInfo').textContent = 'Lỗi nạp não AI: ' + err.message;
+  statusEl.innerHTML = '<b>Lỗi:</b> ' + err.message +
+    ' — thử tải lại file mới và mở bằng Chrome.';
+});
 </script>
 </body>
 </html>
