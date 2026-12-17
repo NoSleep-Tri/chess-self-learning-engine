@@ -4,6 +4,5 @@ __pycache__/
 *.tmp
 *.log
 game.html
-brain.html
 checkpoints/config.json
 .venv/
