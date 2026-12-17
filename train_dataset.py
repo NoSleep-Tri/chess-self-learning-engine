@@ -1,0 +1,268 @@
+"""Học có giám sát từ dataset ván cờ (JSONL: fen + move_uci + result).
+
+"dựng lại ván cờ rồi chỉ sao cho nước đi tiếp theo giống hệt nước đi trong data":
+
+  - Đọc JSONL -> mỗi dòng = 1 vị trí (FEN) + nước đi đúng (UCI) + kết quả ván.
+  - (tuỳ chọn) `--pgn` dựng lại toàn bộ ván từ PGN gốc để đối chiếu JSONL
+    có đúng là dựng lại từ các ván đó không.
+  - Đánh giá trước khi train: trên TOÀN BỘ dataset, mạng xếp nước đi đúng
+    ở top-1 / top-3 / top-5 bao nhiêu % (chỉ so trong các nước hợp lệ).
+  - Train CE (policy one-hot đúng nước data) + MSE (value = kết quả ván).
+  - Đánh giá lại sau khi train -> so sánh.
+
+Ví dụ:
+
+    python train_dataset.py --pgn path/to/games.pgn --epochs 5
+
+Lưu ý: chạy khi trainer self-play DỪNG (tránh 2 tiến trình giành CPU/ghi
+checkpoint cùng lúc). Sau đó tự chơi tiếp từ checkpoint đã train:
+    python train.py --resume-from checkpoints/supervised.pt --save-buffer ...
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+
+import chess
+import chess.pgn
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+from chess_game import board_to_input, move_to_index
+from config import Config
+from network import ChessNet
+from trainer import load_checkpoint, save_checkpoint
+
+
+# ---------------------------------------------------------------------------
+# Dữ liệu
+# ---------------------------------------------------------------------------
+def load_jsonl(path: str, config) -> list:
+    """Đọc JSONL -> list[(planes, policy_onehot, value)] (value theo bên đi)."""
+    samples = []
+    bad_fen = bad_move = 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            try:
+                board = chess.Board(rec["fen"])
+            except Exception:
+                bad_fen += 1
+                continue
+            try:
+                move = chess.Move.from_uci(rec["move_uci"])
+            except Exception:
+                bad_move += 1
+                continue
+            if move not in board.legal_moves:
+                bad_move += 1
+                continue
+
+            # value: kết quả ván quy về bên đang đi (như self_play)
+            res = rec.get("result", "*")
+            z = 1 if res == "1-0" else -1 if res == "0-1" else 0
+            sign = 1 if board.turn == chess.WHITE else -1
+
+            planes = board_to_input(board, [], config.history,
+                                    config.use_repetition_plane,
+                                    config.extended_state)
+            policy = np.zeros(4672, dtype=np.float64)
+            policy[move_to_index(move, board)] = 1.0
+            legal = np.array([move_to_index(mv, board)
+                              for mv in board.legal_moves], dtype=np.int64)
+            samples.append((planes, policy, sign * z, legal))
+    if bad_fen or bad_move:
+        print(f"  (bỏ qua: {bad_fen} FEN lỗi, {bad_move} nước không hợp lệ)")
+    return samples
+
+
+def verify_pgn(pgn_path: str, jsonl_path: str) -> None:
+    """Dựng lại mọi ván trong PGN rồi đối chiếu với JSONL."""
+    positions = []
+    games = 0
+    with open(pgn_path, encoding="utf-8", errors="replace") as f:
+        while True:
+            game = chess.pgn.read_game(f)
+            if game is None:
+                break
+            games += 1
+            board = game.board()
+            for mv in game.mainline_moves():
+                positions.append((board.fen(), mv.uci()))
+                board.push(mv)
+    data = set()
+    with open(jsonl_path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                rec = json.loads(line)
+                data.add((rec["fen"], rec["move_uci"]))
+    pgn_set = set(positions)
+    print(f"PGN : {games} ván, {len(positions)} vị trí ({len(pgn_set)} duy nhất)")
+    print(f"JSONL: {len(data)} vị trí duy nhất")
+    print(f"JSONL ⊆ PGN : {data <= pgn_set} | thiếu trong JSONL: "
+          f"{len(pgn_set - data)} | thừa: {len(data - pgn_set)}")
+
+
+# ---------------------------------------------------------------------------
+# Đánh giá: xếp hạng nước đi đúng trong các nước hợp lệ
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def evaluate(model, samples, config, batch_size=512) -> dict:
+    """Xếp hạng nước đi đúng CHỈ trong các nước hợp lệ (đúng như engine chơi)."""
+    model.eval()
+    hits1 = hits3 = hits5 = n = 0
+    v_ok = v_n = 0
+    v_abs = 0.0
+    for start in range(0, len(samples), batch_size):
+        batch = samples[start:start + batch_size]
+        planes = torch.from_numpy(np.stack([s[0] for s in batch])).float()
+        logits, values = model(planes)
+        logits = logits.numpy()
+        values = values.numpy().reshape(-1)
+        for i, (_, policy, value, legal) in enumerate(batch):
+            target = int(np.argmax(policy))
+            legal_logits = logits[i][legal]
+            target_logit = logits[i][target]
+            rank = int((legal_logits > target_logit).sum()) + 1
+            hits1 += rank == 1
+            hits3 += rank <= 3
+            hits5 += rank <= 5
+            n += 1
+            if value != 0:
+                pred = 1 if values[i] > 0 else -1
+                v_ok += pred == int(value)
+                v_n += 1
+            v_abs += abs(values[i] - value * 0.9)
+    return {
+        "top1": hits1 / max(1, n),
+        "top3": hits3 / max(1, n),
+        "top5": hits5 / max(1, n),
+        "value_sign": v_ok / max(1, v_n),
+        "value_mae": v_abs / max(1, n),
+        "n": n,
+    }
+
+
+def train(model, samples, config, epochs, lr, batch_size) -> dict:
+    model.train()
+    opt = torch.optim.Adam(model.parameters(), lr=lr,
+                           weight_decay=config.weight_decay)
+    scale = float(getattr(config, "value_label_scale", 1.0))
+    idx = list(range(len(samples)))
+    stats = {"policy_loss": 0.0, "value_loss": 0.0, "steps": 0}
+    for ep in range(epochs):
+        random.shuffle(idx)
+        ep_p = ep_v = 0.0
+        steps = 0
+        for s in range(0, len(idx), batch_size):
+            batch = [samples[i] for i in idx[s:s + batch_size]]
+            if len(batch) < 2:
+                continue
+            planes = torch.from_numpy(np.stack([e[0] for e in batch])).float()
+            target_p = torch.from_numpy(np.stack([e[1] for e in batch])).float()
+            target_v = torch.tensor([e[2] * scale for e in batch],
+                                    dtype=torch.float32)
+            logits, value = model(planes)
+            lp = -(target_p * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
+            lv = ((value.view(-1) - target_v) ** 2).mean()
+            loss = lp + lv
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            ep_p += lp.item()
+            ep_v += lv.item()
+            steps += 1
+        print(f"  epoch {ep + 1}/{epochs}: policy_loss={ep_p / steps:.4f} "
+              f"value_loss={ep_v / steps:.4f} steps={steps}")
+        stats = {"policy_loss": ep_p / steps, "value_loss": ep_v / steps,
+                 "steps": steps}
+    return stats
+
+
+def fmt(r: dict) -> str:
+    return (f"top-1 {r['top1'] * 100:.1f}% | top-3 {r['top3'] * 100:.1f}% "
+            f"| top-5 {r['top5'] * 100:.1f}% | value đúng dấu "
+            f"{r['value_sign'] * 100:.1f}% | value MAE {r['value_mae']:.3f}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Học có giám sát từ dataset PGN/JSONL")
+    ap.add_argument("--data", required=True, help="file JSONL (fen, move_uci, result)")
+    ap.add_argument("--pgn", default=None, help="PGN gốc để đối chiếu (tuỳ chọn)")
+    ap.add_argument("--checkpoint", default="checkpoints/latest.pt")
+    ap.add_argument("--out", default="checkpoints/supervised.pt")
+    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--lr", type=float, default=None)
+    ap.add_argument("--batch-size", type=int, default=256)
+    ap.add_argument("--add-to-buffer", action="store_true",
+                    help="nạp ví dụ dataset vào replay buffer của checkpoint")
+    args = ap.parse_args()
+
+    if args.pgn:
+        print("== Đối chiếu PGN với JSONL ==")
+        verify_pgn(args.pgn, args.data)
+
+    ck = load_checkpoint(args.checkpoint)
+    config = Config(**ck["config"])
+    torch.set_num_threads(config.num_threads)
+    model = ChessNet(config)
+    model.load_state_dict(ck["model"])
+    model.eval()
+
+    print(f"\n== Dữ liệu == ({args.data})")
+    samples = load_jsonl(args.data, config)
+    print(f"  {len(samples)} vị trí hợp lệ")
+
+    print(f"\n== Trước khi train (checkpoint {args.checkpoint}, "
+          f"iteration {ck['iteration']}) ==")
+    print(" ", fmt(evaluate(model, samples, config)))
+
+    print(f"\n== Train {args.epochs} epoch, lr="
+          f"{args.lr or config.lr} ==")
+    train(model, samples, config, args.epochs,
+          args.lr or config.lr, args.batch_size)
+
+    print("\n== Sau khi train ==")
+    print(" ", fmt(evaluate(model, samples, config)))
+
+    if args.add_to_buffer:
+        from trainer import ReplayBuffer
+        buf = ReplayBuffer(config.replay_buffer_size)
+        buf.data.extend(ck.get("buffer", []))
+        buf.extend(samples)  # deque maxlen tự giữ bản mới nhất
+        ck["buffer"] = list(buf.data)
+        print(f"  buffer: {len(ck['buffer'])} ví dụ (kèm dataset)")
+
+    save_checkpoint(args.out, model,
+                    torch.optim.Adam(model.parameters()),  # optimizer mới
+                    _Buf(ck.get("buffer", [])), config,
+                    ck["iteration"], ck.get("extra", {}))
+    print(f"Đã lưu {args.out} (iteration {ck['iteration']}). "
+          f"Tiếp tục tự chơi: python train.py --resume-from {args.out} "
+          f"--save-buffer --teacher-stockfish stockfish/stockfish.exe "
+          f"--teacher-every 1 --teacher-positions 96 --teacher-repeat 2")
+
+
+class _Buf:
+    """Bọc list buffer để save_checkpoint nhận (không đụng deque cũ)."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def __len__(self):
+        return len(self.data)
+
+
+if __name__ == "__main__":
+    main()
