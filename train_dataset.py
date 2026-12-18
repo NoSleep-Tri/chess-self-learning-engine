@@ -268,7 +268,9 @@ def fmt(r: dict) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Học có giám sát từ dataset PGN/JSONL")
-    ap.add_argument("--data", required=True, help="file JSONL (fen, move_uci, result)")
+    ap.add_argument("--data", required=True, nargs="+",
+                    help="file JSONL (fen, move_uci, result) — nhận 1 hoặc "
+                         "nhiều file (nhiều file sẽ được gộp)")
     ap.add_argument("--pgn", default=None, help="PGN gốc để đối chiếu (tuỳ chọn)")
     ap.add_argument("--checkpoint", default="checkpoints/latest.pt")
     ap.add_argument("--out", default="checkpoints/supervised.pt")
@@ -305,9 +307,14 @@ def main() -> None:
     model.load_state_dict(ck["model"])
     model.eval()
 
-    print(f"\n== Dữ liệu == ({args.data})")
-    samples, fens = load_jsonl(args.data, config)
-    print(f"  {len(samples)} vị trí hợp lệ")
+    print(f"\n== Dữ liệu == ({', '.join(args.data)})")
+    samples: list = []
+    fens: list = []
+    for path in args.data:
+        s, f = load_jsonl(path, config)
+        samples += s
+        fens += f
+    print(f"  {len(samples)} vị trí hợp lệ (gộp {len(args.data)} file)")
     n_real = len(samples)
     synth: list = []
     if args.material > 0:
