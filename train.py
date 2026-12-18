@@ -22,8 +22,10 @@ import torch
 
 # Console Windows mặc định cp1252 không in được tiếng Việt
 try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace",
+                           line_buffering=True)
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace",
+                           line_buffering=True)
 except Exception:
     pass
 
