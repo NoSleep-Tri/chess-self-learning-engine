@@ -213,10 +213,21 @@ def evaluate(model, samples, config, batch_size=512) -> dict:
     }
 
 
-def train(model, samples, config, epochs, lr, batch_size) -> dict:
-    model.train()
-    opt = torch.optim.Adam(model.parameters(), lr=lr,
-                           weight_decay=config.weight_decay)
+def train(model, samples, config, epochs, lr, batch_size,
+          value_head_only: bool = False) -> dict:
+    if value_head_only:
+        # Đóng băng trunk + policy: chỉ value_head nhận gradient. BN phải ở
+        # eval mode nếu không running stats của trunk vẫn bị cập nhật -> drift.
+        for name, p in model.named_parameters():
+            p.requires_grad = name.startswith("value_head")
+        model.eval()
+        params = [p for p in model.parameters() if p.requires_grad]
+        n_train = sum(p.numel() for p in params)
+        print(f"  (value_head_only: {n_train:,} tham số được train)")
+    else:
+        model.train()
+        params = list(model.parameters())
+    opt = torch.optim.Adam(params, lr=lr, weight_decay=config.weight_decay)
     scale = float(getattr(config, "value_label_scale", 1.0))
     idx = list(range(len(samples)))
     stats = {"policy_loss": 0.0, "value_loss": 0.0, "steps": 0}
@@ -275,6 +286,10 @@ def main() -> None:
                     help="train CHỈ trên dữ liệu quân lực (value head học "
                          "thuần giá trị quân, không bị nhãn ván nhiễu kéo; "
                          "dùng rồi chạy pha mixed để hồi phục policy)")
+    ap.add_argument("--value-head-only", action="store_true",
+                    help="đóng băng trunk + policy_head, chỉ train value_head "
+                         "(BN giữ eval mode) -> học quân lực MÀ không làm "
+                         "policy/top-1 hay feature bị xáo trộn")
     ap.add_argument("--add-to-buffer", action="store_true",
                     help="nạp ví dụ dataset vào replay buffer của checkpoint")
     args = ap.parse_args()
@@ -313,10 +328,12 @@ def main() -> None:
         if not synth:
             raise SystemExit("--material-only can thi --material N")
         train(model, synth, config, args.epochs,
-              args.lr or config.lr, args.batch_size)
+              args.lr or config.lr, args.batch_size,
+              value_head_only=args.value_head_only)
     else:
         train(model, samples + synth, config, args.epochs,
-              args.lr or config.lr, args.batch_size)
+              args.lr or config.lr, args.batch_size,
+              value_head_only=args.value_head_only)
 
     print("\n== Sau khi train (data thật; value trên vị trí quân lực ở "
           "diag_material.py) ==")
