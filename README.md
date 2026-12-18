@@ -1,56 +1,61 @@
-# AlphaZero Chess — Engine tự học từ đầu (không dataset, không bài giảng)
+# AlphaZero Chess — Engine tự học cờ vua (học giám sát → quân lực → tự chơi + thầy)
 
-Engine cờ vua tự học hoàn toàn bằng **self-play reinforcement learning**:
-AI chơi với chính nó, dùng MCTS để khám phá, dùng mạng neural để đánh giá
-và chọn nước, rồi huấn luyện lại trên chính các ván nó đã chơi. Lặp lại vô hạn.
+Engine cờ vua phát triển theo **3 giai đoạn**, đều chạy được trên CPU laptop:
 
-> **Không có dataset, không có file mở đầu (opening book), không có bài giảng,
-> không có weight có sẵn.** `python-chess` chỉ đóng vai trò *bộ luật* (sinh
-> nước hợp lệ, xác định thắng/thua), không phải nguồn tri thức cờ vua.
+1. **Học giám sát** từ ván cờ thật (PGN/JSONL) — mạng học "nước người hay đi".
+2. **Học giá trị quân** — value head được dạy trực tiếp giá trị từng quân cờ
+   (thiếu hậu phải đau, mất xe phải tiếc) bằng vị trí tổng hợp.
+3. **Học tăng cường** — self-play + MCTS, có **thầy Stockfish** chấm bài
+   (imitation learning), mạng tự cải thiện vô hạn.
+
+> `python-chess` chỉ đóng vai trò *bộ luật* (sinh nước hợp lệ, xác định
+> thắng/thua), không phải nguồn tri thức cờ vua. Tri thức đến từ dữ liệu ván
+> thật (giai đoạn 1–2) và từ tự chơi + thầy (giai đoạn 3).
+
+**Trạng thái (18/12/2026):** top-1 **51,2%** trên 162k vị trí data gộp (đang
+dạy tiếp 10 epoch); giá trị quân đã học (thiếu hậu ±0,7, thiếu xe ±0,5);
+`brain.html` đã xuất + parity. Chi tiết ở mục 17.
 
 ---
 
 ## 1. Kiến trúc tổng thể
 
 ```
-                    ┌──────────────┐
-                    │  Bàn cờ mới  │
-                    └──────┬───────┘
-                           │
-        ┌──────────────────▼──────────────────┐
-        │  MCTS (mỗi nước, N simulations)     │◄─────┐
-        │  - selection theo PUCT              │      │
-        │  - expansion bằng mạng neural       │      │
-        │  - backup giá trị (đảo dấu)         │      │
-        └──────────────────┬──────────────────┘      │
-                           │ phân phối visit counts  │
-              ┌────────────▼────────────┐            │
-              │ Chọn nước (temperature) │            │
-              └────────────┬────────────┘            │
-                           │                        │
-                  ┌────────▼────────┐                │
-                  │ Kết thúc ván?   │── chưa ────────┘
-                  └────────┬────────┘
-                           │ xong
-              ┌────────────▼─────────────┐
-              │ Gán value target (z) cho │
-              │ mọi vị trí trong ván     │
-              └────────────┬─────────────┘
-                           │
-              ┌────────────▼─────────────┐
-              │   Replay buffer          │
-              └────────────┬─────────────┘
-                           │
-              ┌────────────▼─────────────┐
-              │ Train mạng (policy+value)│
-              │  L = CE(π, p) + (z-v)²   │
-              └────────────┬─────────────┘
-                           │
-              ┌────────────▼─────────────┐
-              │ Checkpoint + (tuỳ chọn)  │
-              │ so sánh với model cũ     │
-              └────────────┬─────────────┘
-                           └──► lặp lại từ đầu
+        ┌──────────────── GIAI ĐOẠN 1–2: học có giám sát ────────────────┐
+        │  JSONL (fen, nước đi, kết quả) + vị trí quân lực tổng hợp      │
+        │        │                                                        │
+        │        ▼                                                        │
+        │  train_dataset.py ──► L = CE(π, p) + (label − v)²              │
+        └────────────────────────────┬─────────────────────────────────────┘
+                                     │ checkpoints/supervised.pt
+                                     ▼
+        ┌──────────────── GIAI ĐOẠN 3: học tăng cường ──────────────────┐
+        │                    ┌──────────────┐                            │
+        │                    │  Bàn cờ mới  │                            │
+        │                    └──────┬───────┘                            │
+        │       ┌──────────────────▼──────────────────┐                  │
+        │       │  MCTS (mỗi nước, N simulations)     │◄─────┐          │
+        │       │  - selection theo PUCT              │      │          │
+        │       │  - expansion bằng mạng neural       │      │          │
+        │       │  - backup giá trị (đảo dấu)         │      │          │
+        │       └──────────────────┬──────────────────┘      │          │
+        │                  phân phối visit counts            │          │
+        │       ┌──────────────────▼──────────────────┐      │          │
+        │       │ Chọn nước (temperature)             │      │          │
+        │       └──────────────────┬──────────────────┘      │          │
+        │                  kết thúc ván? ── chưa ────────────┘          │
+        │                       │ xong                                  │
+        │       ┌───────────────▼────────────────────┐                  │
+        │       │  Replay buffer (kết quả ván z)     │                  │
+        │       │  + Thầy Stockfish chấm (π*, v*)    │◄── teacher.py    │
+        │       └───────────────┬────────────────────┘                  │
+        │                       ▼                                       │
+        │       ┌────────────────────────────────────┐                  │
+        │       │ Train: L = CE(π, p) + (s·z − v)²   │                  │
+        │       └───────────────┬────────────────────┘                  │
+        │                       ▼                                       │
+        │       checkpoints/latest.pt ──► lặp lại                       │
+        └───────────────────────────────────────────────────────────────┘
 ```
 
 ### Các file
@@ -58,15 +63,22 @@ và chọn nước, rồi huấn luyện lại trên chính các ván nó đã c
 | File | Vai trò |
 |------|---------|
 | `config.py` | Mọi hyperparameter, parse CLI, lưu/đọc config JSON |
-| `chess_game.py` | Biểu diễn bàn cờ → planes; mã hoá/giải mã nước (4672) |
+| `chess_game.py` | Biểu diễn bàn cờ → planes; mã hoá/giải mã nước (4672); `material_z()` |
 | `network.py` | Residual CNN + 2 head: policy (4672 logits), value (scalar) |
 | `mcts.py` | Cây MCTS, PUCT, expansion, backup, Dirichlet noise |
 | `self_play.py` | Sinh một ván tự chơi, tạo training examples |
 | `trainer.py` | Replay buffer, training step, save/load checkpoint |
+| `train.py` | Vòng lặp học tăng cường: self-play → (thầy) → train → checkpoint |
+| `train_dataset.py` | **Học giám sát** từ JSONL + vị trí quân lực tổng hợp (giai đoạn 1–2) |
+| `teacher.py` | **Thầy Stockfish**: chấm vị trí self-policy → nhãn π*, v* |
+| `diag_material.py` | **Chẩn đoán**: value head có biết giá trị quân? policy có biết ăn quân treo? |
+| `measure_value.py` | Chẩn đoán value head có bão hoà hay không |
+| `export_html.py` | Gói checkpoint → `brain.html` (chơi bằng trình duyệt, không cần PyTorch) |
 | `evaluate.py` | Đấu giữa 2 model (dùng cho gating) |
-| `train.py` | Vòng lặp chính: self-play → train → checkpoint → lặp |
-| `test_encoding.py` | Kiểm tra round-trip mã hoá nước |
 | `play.py` | Con người đấu với model đã học qua terminal |
+| `watch.py` | Xem self-play chạy |
+| `test_encoding.py` | Kiểm tra round-trip mã hoá nước |
+| `test_rules.py` | Kiểm tra luật cờ (FIDE) |
 
 ---
 
@@ -80,7 +92,10 @@ Mỗi vị trí được mã thành **14 kênh 8×8**, luôn theo góc nhìn c�
 - 1 kênh: vị trí đã lặp lại hay chưa (`use_repetition_plane`, mặc định tắt vì tốn CPU)
 - 1 kênh: halfmove clock / 100 (thông tin tiến triển của ván)
 
-Nếu `history = H`, input là **14·H** kênh gồm H vị trí gần nhất. Mặc định
+Nếu bật `extended_state=True` (mặc định trong checkpoint hiện tại) thêm 6 kênh:
+side-to-move, 4 kênh quyền nhập thành, ô en passant → **20 kênh** (20 planes).
+
+Nếu `history = H`, input là **20·H** kênh gồm H vị trí gần nhất. Mặc định
 `H = 1` để chạy nhanh trên CPU; tăng lên 2–4 nếu máy đủ khoẻ.
 
 ## 3. Mã hoá nước đi (policy = 4672)
@@ -102,7 +117,7 @@ thành, kiwipete, 50 vị trí ngẫu nhiên).
 ## 4. Mạng neural
 
 ```
-input (14·H, 8, 8)
+input (20·H, 8, 8)
    │
  conv 3×3 → BN → ReLU  (C filter)
    │
@@ -112,7 +127,7 @@ input (14·H, 8, 8)
    └── value head:  conv1×1 → 1 kênh → flatten → Linear → ReLU → Linear → tanh
 ```
 
-Config nhỏ (CPU, demo): `C=32, B=2`. Config lớn hơn: `C=64, B=5` (mặc định).
+Checkpoint hiện tại: `C=64, B=5` → **988.679 tham số** (gộp BatchNorm).
 
 ## 5. MCTS + PUCT
 
@@ -134,25 +149,187 @@ Q(s')   = W(s') / N(s')
 
 Sau N simulations, **policy target** = phân phối số lượt thăm ở root.
 Nước được đi thực tế chọn theo `counts^(1/τ)`: `τ = 1` trong `temp_moves`
-nước đầu, sau đó `τ = 0` (chọn nước thăm nhiều nhất).
+nước đầu, sau đó `τ ≈ 0.3` (gần như chọn nước thăm nhiều nhất).
 
-## 6. Hàm loss
+---
+
+## 6. Giai đoạn 1 — Học giám sát từ ván thật (`train_dataset.py`)
+
+Từ "mạng không biết gì" (top-1 6,2% = đoán ngẫu nhiên) lên "chơi đúng kiểu
+người" — học trực tiếp các nước đi trong dataset:
+
+```powershell
+# 1 file JSONL
+python train_dataset.py --data data.jsonl --epochs 20 --out checkpoints/supervised.pt
+
+# Nhiều file (gộp lại) + giá trị quân cùng lúc
+python train_dataset.py --data cu.jsonl moi.jsonl --checkpoint checkpoints/supervised.pt `
+  --epochs 10 --material 8000 --material-repeat 3 --out checkpoints/supervised.pt
+```
+
+**Dữ liệu** dạng JSONL mỗi dòng:
+
+```json
+{"fen": "rnbqkbnr/...", "move_uci": "e2e4", "turn": "white", "elo": 590, "result": "0-1"}
+```
+
+**Đánh giá** sau mỗi lượt train: top-1 / top-3 / top-5 (nước đúng có nằm trong
+kết quả mạng không, **chỉ tính trên các nước hợp lệ**), % value đúng dấu,
+value MAE.
+
+### Nhãn value "hòa trộn" (quan trọng)
+
+Ván amateur có nhiều kiểu thắng **không phải do hơn quân** (thắng do đối thủ
+hết giờ, ván cắt ngang...) — học thẳng `result` sẽ dạy value head "quân lực
+không quan trọng". Vì thế nhãn value được hòa trộn:
 
 ```
-L = CE(π_target, p_logits) + (s·z - v)²
+w      = min(0.7, |material_z(board)|)     # thế càng lệch quân thì càng tin quân lực
+value  = (1−w)·game_result + w·material_z
 ```
 
-- `π_target`: phân phối visit counts của MCTS.
-- `z`: kết quả ván (+1 thắng, -1 thua, 0 hoà), quy đổi theo bên đã đi nước đó.
-- `s = value_label_scale` (mặc định 0.9): **làm mềm nhãn value** khi tính loss
-  (áp cho cả buffer cũ lẫn mới). Tanh với nhãn ±1 bị đẩy bão hoà → mạng
-  "lúc nào cũng chấm mình thắng"; nhãn ±0.9 giữ gradient còn chỗ thở.
+Thế cân bằng → học từ kết quả ván; thế lệch quân → học theo chênh lệch quân.
+
+### Vị trí quân lực tổng hợp (`--material`)
+
+Tự sinh vị trí bằng cách **gỡ 1–4 quân cờ** khỏi FEN trong dataset (giữ vua
+đúng luật, bỏ nhập thành/en passant, yêu cầu vị trí còn hợp lệ):
+
+- `--material N` — thêm N vị trí tổng hợp (nhãn `value = material_z`,
+  **policy = 0** → không tạo gradient policy, chỉ dạy value).
+- `--material-repeat N` — nhân bản N lần (tăng trọng số).
+- `--material-only` — train **chỉ** trên vị trí quân lực (value học thuần,
+  không bị nhãn ván nhiễu kéo). Dùng rồi phải chạy pha mixed để hồi policy.
+- `--value-head-only` — đóng băng trunk + policy (BN ở eval mode), chỉ train
+  `value_head` → học quân lực **không thể** làm hỏng top-1 hay feature.
+
+### Công thức train
+
+```
+L = CE(π, p) + (label − v)²        # policy: one-hot nước thật; value: nhãn hòa trộn
+```
+
+**Công thức pha đã kiểm chứng** (máy 4 nhân, ~1–3 giờ/mẻ):
+
+| Pha | Lệnh | Kết quả |
+|-----|------|---------|
+| 1. Giám sát | `--data cu.jsonl moi.jsonl --epochs 15` | top-1 → 70%+ |
+| 2. Quân lực | `--material-only --material 8000 --material-repeat 4 --epochs 12` | value fit ±0,9 (nhưng policy vỡ) |
+| 3. Hồi policy | `--material 8000 --material-repeat 3 --epochs 8` (mixed) | policy về ~89%, quân lực giữ ~±0,5 |
+
+> **Bài học đã gặp:** mọi pha `--material-only` đều làm policy top-1 sụt
+> (17% → cần pha mixed hồi); đổi trunk bằng lr thấp cũng vẫn kéo lệch policy
+> head. Luôn luôn kết thúc bằng pha mixed.
+
+---
+
+## 7. Giai đoạn 2 — Value head biết giá trị quân cờ (`diag_material.py`)
+
+```powershell
+python diag_material.py --checkpoint checkpoints/supervised.pt
+```
+
+Hai bài test:
+
+1. **Value**: đặt bàn cờ thiếu đúng 1 quân (hậu/xe/mã/tốt) cho một bên →
+   value phải **đúng dấu và đúng bậc** (thiếu hậu đau nhất, thiếu tốt ít nhất).
+2. **Policy**: nước ăn quân **treo** (quân địch không được bảo vệ) phải nằm
+   top-1/top-3 trong phân phối.
+
+Kết quả đã đạt (sau chu trình pha A–E):
+
+| Vị trí | Đầu tiên | Sau huấn luyện |
+|--------|----------|----------------|
+| Thiếu hậu | ±0,01–0,34 (sai chiều) | **−0,72 / +0,66** |
+| Thiếu xe | sai chiều | **−0,55 / +0,39** |
+| Fit tổng hợp (corr / MAE) | 0,375 / 0,60 | **0,80 / 0,32** |
+| Ăn quân treo | rank 30/30 | **rank 1–4** |
+
+`measure_value.py` là chẩn đoán bổ sung: value head có bị **bão hoà**
+(`|v|>0,9` ở gần mọi vị trí) hay không — xem mục 15.
+
+---
+
+## 8. Giai đoạn 3 — Học tăng cường + thầy Stockfish
+
+Tự chơi không thì mạng tiến rất chậm (mất hàng nghìn iteration mới biết nhìn
+nước ăn quân). `teacher.py` dùng **Stockfish** chấm bài các vị trí self-play,
+mạng học bắt chước thầy — vẫn tự chơi, thầy chỉ thêm tín hiệu chất lượng cao
+(kiểu Expert Iteration). **Đánh giá của Stockfish bản chất là quân lực** →
+thầy cũng củng cố value head tự nhiên.
+
+```powershell
+# Khởi động từ checkpoint đã học giám sát, buffer sạch, thầy chấm mỗi iteration
+python train.py --resume-from checkpoints/supervised.pt --save-buffer `
+  --num-simulations 40 --games-per-iteration 6 --epochs-per-iteration 2 `
+  --num-threads 6 --max-plies 200 --opening-random-plies 10 --temp-final 0.3 `
+  --teacher-stockfish stockfish/stockfish.exe --teacher-every 1 `
+  --teacher-positions 96 --teacher-repeat 2 --teacher-depth 12 --teacher-multipv 4
+```
+
+### Cài thầy (1 lần)
+
+```powershell
+# Tải bản chính thức từ GitHub release của Stockfish (vd sf_19):
+# https://github.com/official-stockfish/Stockfish/releases
+# Giải nén file exe vào thư mục stockfish/ (đã nằm trong .gitignore)
+```
+
+### Thầy chấm như thế nào
+
+- Lấy ngẫu nhiên `teacher_positions` vị trí trong các ván self-play vừa chơi.
+- Stockfish phân tích `depth=12` (tuning bằng `--teacher-depth`), `multipv=4`.
+- **Policy target** = softmax trên điểm centipawn (`teacher_tau=50`) của 4 nước
+  tốt nhất thầy tìm được → mạng học "nước nào hay theo thầy".
+- **Value target** = `tanh(cp / 400)`: ±100cp ≈ 0,24 · ±400cp ≈ 0,76 ·
+  chiếu hết ≈ ±1 → đánh giá của thầy, quy về bên đang đi.
+- `teacher_repeat=N` — mỗi vị trí được lặp N lần trong batch (tăng trọng số
+  mà không tốn thêm thời gian Stockfish).
+- Ví dụ được nạp vào **cùng replay buffer**, huấn luyện bằng đúng loss cũ
+  (CE + MSE) — không cần thay đổi gì khác.
+
+| Tham số | Ý nghĩa | Mặc định |
+|---------|---------|---------|
+| `teacher_stockfish` | đường dẫn exe (`""` = tắt) | `""` |
+| `teacher_every` | mỗi N iteration gọi thầy | 0 (tắt) |
+| `teacher_positions` | vị trí chấm mỗi lần gọi | 64 |
+| `teacher_depth` | độ sâu thầy suy nghĩ | 12 |
+| `teacher_multipv` | số nước tốt nhất thầy gợi ý | 4 |
+| `teacher_tau` | nhiệt độ softmax (cp) cho policy | 50 |
+| `teacher_value_scale` | cp chia để ra value (`tanh(cp/scale)`) | 400 |
+| `teacher_repeat` | nhân bản ví dụ thầy | 1 |
+
+> **Bài học về buffer:** khi resume từ checkpoint học giám sát, buffer cũ
+> (20k ví dụ từ não **yếu trước khi học**) chứa target policy MCTS cũ — train
+> lại sẽ học ngược (policy_loss 4,3 → yavaş chậm quên bài đã học). **Luôn
+> xóa buffer cũ khi đổi "bộ não"**: copy checkpoint → `ck['buffer'] = []` →
+> lưu thành file riêng rồi `--resume-from` file đó.
+
+> Lưu ý: máy yếu thì giảm `teacher_depth` xuống 10–11 hoặc tăng
+> `teacher_every` lên 5–10. Thầy tốn CPU cả trong lúc self-play chạy —
+> nếu máy chỉ có 4 nhân, giữ `Threads=2` cho Stockfish như mặc định.
+
+---
+
+## 9. Loss (cả 3 giai đoạn dùng chung một mạng)
+
+```
+L = CE(π_target, p_logits) + (s·z − v)²
+```
+
+- `π_target`: one-hot nước thật (giám sát) / phân phối visit counts MCTS
+  (tự chơi) / softmax điểm Stockfish (thầy).
+- `z`: kết quả ván (+1 thắng, -1 thua, 0 hoà) hoặc nhãn hòa trộn quân lực
+  (giám sát), quy đổi theo bên đã đi nước đó.
+- `s = value_label_scale` (mặc định 0.9): **làm mềm nhãn value** khi tính loss.
+  Tanh với nhãn ±1 bị đẩy bão hoà → mạng "lúc nào cũng chấm mình thắng";
+  nhãn ±0.9 giữ gradient còn chỗ thở.
 - `v`: đầu ra value head.
 - Optimizer Adam, weight decay, learning rate giảm dần theo số iteration.
 
-**Không có ground-truth nào từ con người** — π và z đều tự sinh ra từ self-play.
+---
 
-## 7. Checkpoint & chạy liên tục
+## 10. Checkpoint & chạy liên tục
 
 Mỗi iteration lưu:
 
@@ -161,7 +338,14 @@ Mỗi iteration lưu:
 - `checkpoints/iter_XXXXX.pt` — snapshot theo số iteration, không chứa buffer, chỉ giữ tối đa `max_snapshots` (mặc định 5) file gần nhất
 - `checkpoints/config.json` — cấu hình đã dùng
 
-> Vì sao phải tách như vậy: buffer 20.000 examples nặng ~470 MB/file. Bản đầu
+Các file riêng theo giai đoạn:
+
+| File | Nội dung |
+|------|----------|
+| `checkpoints/supervised.pt` | Não đã học giám sát + quân lực (nguồn cho RL) |
+| `checkpoints/rl.pt` | Bản copy supervised với **buffer ròng** (bắt đầu RL sạch) |
+
+> Vì sao phải tách buffer: buffer 20.000 examples nặng ~470 MB/file. Bản đầu
 > ghi buffer vào cả 3 file mỗi iteration khiến `checkpoints/` phình lên
 > ~46 GB và làm đầy đĩa (`ios_base::badbit`). Nay `best.pt`/snapshot bỏ buffer,
 > snapshot cũ tự bị cắt, và lỗi ghi đĩa chỉ bị bỏ qua (log lại) chứ không làm
@@ -176,7 +360,7 @@ Chạy tiếp: `python train.py --resume-from checkpoints/latest.pt`.
 
 ---
 
-## 8. Hướng dẫn chạy
+## 11. Hướng dẫn chạy
 
 ```powershell
 # Cài đặt (đã làm)
@@ -185,30 +369,30 @@ python -m pip install torch python-chess numpy
 # Kiểm tra pipeline trong 1 ván
 python train.py --smoke-test
 
-# Kiểm tra mã hoá nước
+# Kiểm tra mã hoá nước + luật
 python test_encoding.py
+python test_rules.py
 
-# Chạy huấn luyện vô hạn (cấu hình mặc định)
-python train.py
+# ── Giai đoạn 1–2: học giám sát từ data ──
+python train_dataset.py --data dataset.jsonl --epochs 20 --out checkpoints/supervised.pt
+python diag_material.py --checkpoint checkpoints/supervised.pt
 
-# Chạy cấu hình nhẹ để thấy kết quả sớm trên CPU
-python train.py --num-simulations 10 --games-per-iteration 2 --num-blocks 2 --num-channels 32 --temp-moves 8
+# ── Giai đoạn 3: học tăng cường + thầy ──
+python train.py --resume-from checkpoints/rl.pt --save-buffer `
+  --teacher-stockfish stockfish/stockfish.exe --teacher-every 1
 
-# Bật đối chiếu: chỉ giữ model mới nếu thắng model cũ (>55%)
-python train.py --use-gating --eval-games 4 --eval-simulations 10
+# Đấu thử với AI
+python play.py --checkpoint checkpoints/supervised.pt --simulations 50 --human white
 
-# Tiếp tục từ checkpoint
-python train.py --resume-from checkpoints/latest.pt
-
-# Đấu thử với AI (sau khi có checkpoint)
-python play.py --checkpoint checkpoints/best.pt --simulations 50 --human white
+# Xuất bản chơi trên trình duyệt (không cần PyTorch)
+python export_html.py --checkpoint checkpoints/supervised.pt
 ```
 
 Log vừa in ra màn hình vừa ghi vào `train.log`.
 
 ---
 
-## 9. Tuning cho máy không GPU
+## 12. Tuning cho máy không GPU
 
 | Tham số | Ý nghĩa | Demo nhanh | Chạy thật |
 |---------|--------|-----------|-----------|
@@ -226,10 +410,10 @@ Log vừa in ra màn hình vừa ghi vào `train.log`.
 | `avoid_repetition` | lọc nước dẫn tới vị trí đã thấy | True | True |
 | `detect_repetition` | kết thúc ván khi lặp theo FIDE | True | True |
 | `repetition_count` | số lần lặp để hoà (3 = FIDE, 5 = mở rộng) | 3 | 3–5 |
-| `opening_random_plies` | đi ngẫu nhiên N nước đầu ván self-play (đa dạng thế cờ) | 6 | 4–8 |
+| `opening_random_plies` | đi ngẫu nhiên N nước đầu ván self-play (đa dạng thế cờ) | 6 | 4–10 |
 | `truncated_label` | nhãn cho ván chạm `max_plies` chưa phân định: `material` = chấm theo quân lực (giữ dữ liệu, nhãn cân bằng ~0), `draw` = gán hoà 0, `discard` = bỏ dữ liệu ván | material | material |
-| `extended_state` | thêm kênh side-to-move, nhập thành, en passant | False | True (train lại từ đầu) |
-| `fresh_buffer` | khi resume bỏ buffer cũ, chỉ giữ weight | False | False (chỉ bật 1 lần để xả nhãn hoà giả) |
+| `extended_state` | thêm kênh side-to-move, nhập thành, en passant | False | **True** (checkpoint hiện tại) |
+| `fresh_buffer` | khi resume bỏ buffer cũ, chỉ giữ weight | False | False (xem bài học buffer ở mục 8) |
 
 Mẹo:
 - Để máy chạy hết công suất, tăng `num_threads` tới số core vật lý.
@@ -238,27 +422,32 @@ Mẹo:
 - `temp_moves` lớn → nhiều nước ngẫ nhiên đầu ván → đa dạng dữ liệu nhưng
   ván dài. Giảm xuống 8–15 để ván ngắn hơn.
 
-## 10. Kỳ vọng thực tế
+## 13. Kỳ vọng thực tế
 
-- Đây là AlphaZero thu nhỏ. Trên CPU, bạn sẽ thấy **loss policy giảm dần**,
-  ván đấu ngắn dần, và AI dần ưu tiên các nước hợp lý (ăn quân, chiếu, phát
-  triển) thay vì nước ngẫ nhiên.
-- Để đạt trình độ cao cần rất nhiều iteration (hàng ngàn giờ CPU), mạng lớn
-  và nhiều simulations. Engine này cho phép chạy liên tục + checkpoint nên bạn
-  cứ để nó chạy và quay lại xem `best.pt` sau vài giờ/ngày.
+- **Học giám sát** cho kết quả thấy ngay: top-1 trên dataset từ ~6% lên
+  70–92% tùy độ sạch của data (data Elo thấp nhiều nước sai → trần ~70%).
+- **Học tăng cường** tiến chậm trên CPU: mỗi iteration ~10–17 phút (6 ván +
+  thầy + train), cần hàng trăm đến hàng nghìn iteration. Nhận biết tiến bộ:
+  `policy_loss` giảm dần, ván kết thúc bằng `CHECKMATE` thay vì `MAX_PLIES`.
+- Vượt Stockfish thì **không khả thi** trên laptop 4 nhân (Stockfish dùng
+  hàng nghìn giờ CPU + kinh nghiệm cờ được code tay 30 năm). Mục tiêu hợp lý:
+  chơi chắc, biết nhìn nước ăn/chiếu, không lỗi ngớ ngẩn.
 - Nếu có GPU sau này, chỉ cần đổi `device` và tăng `num_channels/num_blocks`;
   phần còn lại giữ nguyên.
 
-## 11. Đọc log & xử lý ván bị lặp
+## 14. Đọc log & xử lý ván bị lặp
 
 Log mỗi iteration có dạng:
 
 ```
-ván 1/2: {'plies': 94, 'result': -1, 'reason': 'CHECKMATE'} | examples=94
-train: {'policy_loss': 7.89, 'value_loss': 0.10, 'total_loss': 7.99, 'steps': 13}
+ván 1/6: {'plies': 162, 'result': 0, 'reason': 'DRAW'} | examples=162 | buffer=558
+teacher: {'cham': 96, 'of': 96, 'depth': 12, 'multipv': 4, 'xN': 2}
+train: {'policy_loss': 2.50, 'value_loss': 0.21, 'total_loss': 2.71, 'steps': 106}
 ```
 
 - `policy_loss` giảm dần theo thời gian → mạng đang học được phân phối của MCTS.
+  Mức ~2 là **bình thường** với target MCTS (phân bố trải trên ~30 nước);
+  one-hot ~0,3 chỉ có khi học thẳng dataset (giám sát).
 - `value_loss` nhỏ và dao động → đánh giá kết quả ván đang dần chuẩn.
 - `reason`: `CHECKMATE` / `REPETITION` (lặp 3 lần theo FIDE) /
   `NO_PROGRESS` (60 plies không bắt quân/nước tốt) / `MAX_PLIES` / `DRAW`.
@@ -286,9 +475,7 @@ train: {'policy_loss': 7.89, 'value_loss': 0.10, 'total_loss': 7.99, 'steps': 13
   `truncated_label="material"`: ván hết nước mà quân lực cân bằng nhận nhãn
   ~0 (hoà thật), hơn thua rõ nhận ±(0..1) — dữ liệu được giữ và phân phối
   nhãn có cả 0 lẫn ±1. Kèm theo đó `value_label_scale=0.9` làm mềm nhãn khi
-  tính loss (mục 6), và `opening_random_plies` tạo đa dạng thế cờ. Buffer đầy
-  xả theo FIFO, dùng `--fresh-buffer` **một lần** nếu buffer cũ đã bị nhiễm
-  nhãn xấu; các lần chạy sau bỏ cờ này và kèm `--save-buffer` như thường.
+  tính loss (mục 9), và `opening_random_plies` tạo đa dạng thế cờ.
 - **`avoid_repetition` có 3 lớp**: (1) cấm quay lại vị trí đã thấy (`_transposition_key`),
   (2) cấm hoàn tác nước mình ngay trước, (3) cấm đi lại cùng cặp ô `from→to`
   lần thứ 3 trở đi, và cấm quay lại cùng một *bố trí quân* (`board_fen`).
@@ -298,7 +485,101 @@ train: {'policy_loss': 7.89, 'value_loss': 0.10, 'total_loss': 7.99, 'steps': 13
   quá 60 plies không bắt quân/không đi tốt thì hoà. Giảm xuống `40` nếu muốn
   dứt khoát hơn, tăng `100` nếu muốn đúng luật FIDE 50 nước.
 
-## 12. Audit luật cờ vua (FIDE) — cái nào đã có, cái nào không
+## 15. Chẩn đoán value head (`measure_value.py`)
+
+Vấn đề đã gặp: value head **bão hoà** — chấm ~±1 ở gần như mọi vị trí,
+thế khởi điểm cũng bị chấm gần như chắc thắng (+0,99 rồi −0,96 ở hai
+iteration khác nhau), khiến MCTS dẫn nước sai vì tin tưởng giả.
+
+```powershell
+python measure_value.py
+python measure_value.py --checkpoint checkpoints/iter_00150.pt
+```
+
+Báo cáo trên 3 loại dữ liệu (thế khởi điểm, ván do chính mạng tự chơi,
+ván đi ngẫu nhiên — OOD): giá trị trung bình, tỉ lệ bão hoà `|v|>0,9`,
+tỉ lệ thế cân bằng `|v|<0,2`, và tách theo bên đang đi.
+
+Chẩn đoán được dùng để đánh giá sửa chữa:
+
+- **`value_label_scale = 0.9`** (xem mục 9): làm mềm nhãn ±1 → ±0.9 ngay
+  lúc tính loss, chặn tanh bão hoà. Áp đồng nhất cho buffer cũ lẫn mới
+  nên không cần `--fresh-buffer` khi nâng cấp.
+- **`truncated_label = "material"`** (mục 14): thống kê log cho thấy 82%
+  ván self-play chạm `max_plies` bị *bỏ* (0 ván kết thúc bằng lặp/pat/hoà
+  tự nhiên) → value head chỉ thấy nhãn ±1, không bao giờ thấy nhãn 0.
+  Nay ván cắt được chấm theo quân lực: cân bằng → 0, hơn thua rõ → ±.
+- Mục tiêu hợp lý: thế khởi điểm gần 0 (cờ mới bắt đầu thì không bên
+  nào hơn), tỉ lệ `|v|>0,9` giảm rõ, vẫn giữ được tín hiệu thắng/thua
+  (không phải kéo mọi thứ về 0).
+
+## 16. Gói bộ não AI thành 1 file HTML (`export_html.py`)
+
+```powershell
+python export_html.py --checkpoint checkpoints/supervised.pt
+```
+
+Sinh ra `brain.html` (~2,5 MB) chứa toàn bộ trọng số của checkpoint
+(gộp BatchNorm + lượng tử **int16**) cùng bộ luật cờ, MCTS và giao diện đấu
+cờ tự chứa. Mở file bằng trình duyệt là đấu ngay với AI, không cần PyTorch
+hay mạng. (Mặc định không truyền `--checkpoint` thì lấy `best.pt`.)
+
+**Kiểm tra parity HTML ↔ PyTorch** sau mỗi lần xuất (bắt buộc trước khi push):
+
+```powershell
+# Trên trình duyệt (console) — trả {value, top[{uci,logit}], legalCount}
+window.__brainTest("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+```
+
+So với output PyTorch cùng FEN: value lệch ≤0,001, top-3 giống hệt là đạt.
+
+Sau khi xuất: `git add brain.html` → commit → push để bản trên GitHub
+cũng được cập nhật.
+
+---
+
+## 17. Kết quả & trạng thái hiện tại
+
+### Học giám sát trên dataset (bảng tổng hợp)
+
+| Chỉ số | Từ đầu | Sau huấn luyện |
+|--------|--------|----------------|
+| top-1 (Tribui27 36k vị trí) | 6,2% | **92,0%** (20 epoch) |
+| top-1 (data gộp 162k vị trí) | 34,6% | **51,2%** (5 epoch, đang dạy tiếp) |
+| top-3 (data gộp) | 51,2% | **75,5%** |
+| Value đúng dấu | 35,8% | 46,0% (trên data nhiễu) |
+| Fit quân lực (corr / MAE) | 0,375 / 0,60 | **0,80 / 0,32** |
+
+### Value head biết giá trị quân (diag_material)
+
+| Thế cờ | Trước | Sau |
+|--------|-------|-----|
+| Trắng thiếu hậu | sai chiều | **−0,72** |
+| Đen thiếu hậu | sai chiều | **+0,66** |
+| Trắng thiếu xe | sai chiều | **−0,55** |
+| Đen thiếu xe | sai chiều | **+0,39** |
+| Ăn quân treo (policy) | rank 30/30 | **rank 1–4** |
+
+### Dữ liệu
+
+| Bộ | Ván | Vị trí | Ghi chú |
+|----|-----|--------|---------|
+| Tribui27 | 628 | 35.997 | ván thật của Tribui27, Elo ~700 |
+| peer | 2.146 | 126.363 | pool đối thủ cùng trình độ (Elo 484–683, 2026) |
+| **Gộp** | **2.774** | **162.358** (148k duy nhất) | đang train |
+| Quân lực tổng hợp | — | 24.000–32.000 | tự sinh từ FEN trong dataset |
+
+### Kế hoạch còn lại
+
+1. Hoàn tất 10 epoch trên data gộp → số top-1 cuối.
+2. Xuất `brain.html` → parity → push.
+3. Tiếp tục học tăng cường (self-play + thầy) từ checkpoint mới, buffer sạch.
+4. Định kỳ: `diag_material.py` (quân lực còn không?) + `measure_value.py`
+   (value có bão hoà không?) → xuất bản mới.
+
+---
+
+## 18. Audit luật cờ vua (FIDE) — cái nào đã có, cái nào không
 
 `python-chess` là bộ sinh nước/kiểm tra luật; phần tự viết chỉ là *biểu diễn*
 và *kết thúc ván*. Đã kiểm bằng `test_rules.py` + `test_encoding.py`.
@@ -320,107 +601,18 @@ và *kết thúc ván*. Đã kiểm bằng `test_rules.py` + `test_encoding.py`.
 | Đề nghị hoà / đầu hàng / hết giờ | ❌ không mô hình hoá | vô nghĩa trong self-play (không có đối thủ con người) |
 | Chess960 | ❌ không hỗ trợ | encoding nhập thành giả định vua đi e1→g1/c1 |
 
-**Kết luận:** luật đi nước và kết quả ván là đúng. Hai điểm từng thiếu là
-*thông tin đầu vào* (side-to-move, castling rights, en passant) — giờ đã có.
-Nếu dùng `extended_state=True`, input là 20 kênh và **phải huấn luyện lại từ đầu**
-(checkpoint 14 kênh cũ vẫn dùng được với cấu hình mặc định).
+**Kết luận:** luật đi nước và kết quả ván là đúng. Checkpoint hiện tại dùng
+`extended_state=True` (20 kênh) nên đủ thông tin side-to-move, quyền nhập
+thành, en passant.
 
-## 13. Hướng cải tiến tiếp theo
+## 19. Hướng cải tiến tiếp theo
 
 - Batch hoá MCTS (gọi mạng một lần cho nhiều leaf) → tăng tốc đáng kể.
-- Mặc định `extended_state=True` + `history ≥ 2` khi đã có đủ tài nguyên.
-- Đấu với engine bên ngoài qua UCI để đo trình độ thật (vd `evaluate.py`
-  đấu với chính Stockfish làm thầy — đánh giá Elo khách quan).
-
-## 14. Gói bộ não AI thành 1 file HTML
-
-```powershell
-python export_html.py
-```
-
-Sinh ra `brain.html` (~2,5 MB) chứa toàn bộ trọng số của checkpoint mới nhất
-(`checkpoints/best.pt`, gộp BatchNorm + lượng tử int16) cùng bộ luật cờ,
-MCTS và giao diện đấu cờ tự chứa. Mở file bằng trình duyệt là đấu ngay với
-AI, không cần PyTorch hay mạng. Huấn luyện thêm xong thì chạy lại lệnh trên
-để cập nhật; sau đó `git add brain.html` → commit → push để bản trên GitHub
-cũng được cập nhật.
-
-## 15. Chẩn đoán độ tự tin của value head (`measure_value.py`)
-
-Vấn đề đã gặp: value head **bão hoà** — chấm ~±1 ở gần như mọi vị trí,
-thế khởi điểm cũng bị chấm gần như chắc thắng (+0,99 rồi −0,96 ở hai
-iteration khác nhau), khiến MCTS dẫn nước sai vì tin tưởng giả.
-
-```powershell
-python measure_value.py
-python measure_value.py --checkpoint checkpoints/iter_00150.pt
-```
-
-Báo cáo trên 3 loại dữ liệu (thế khởi điểm, ván do chính mạng tự chơi,
-ván đi ngẫu nhiên — OOD): giá trị trung bình, tỉ lệ bão hoà `|v|>0,9`,
-tỉ lệ thế cân bằng `|v|<0,2`, và tách theo bên đang đi.
-
-Chẩn đoán được dùng để đánh giá sửa chữa:
-
-- **`value_label_scale = 0.9`** (xem mục 6): làm mềm nhãn ±1 → ±0.9 ngay
-  lúc tính loss, chặn tanh bão hoà. Áp đồng nhất cho buffer cũ lẫn mới
-  nên không cần `--fresh-buffer` khi nâng cấp.
-- **`truncated_label = "material"`** (mục 11): thống kê log cho thấy 82%
-  ván self-play chạm `max_plies` bị *bỏ* (0 ván kết thúc bằng lặp/pat/hoà
-  tự nhiên) → value head chỉ thấy nhãn ±1, không bao giờ thấy nhãn 0.
-  Nay ván cắt được chấm theo quân lực: cân bằng → 0, hơn thua rõ → ±.
-- Mục tiêu hợp lý: thế khởi điểm gần 0 (cờ mới bắt đầu thì không bên
-  nào hơn), tỉ lệ `|v|>0,9` giảm rõ, vẫn giữ được tín hiệu thắng/thua
-  (không phải kéo mọi thứ về 0).
-
-## 16. Thầy Stockfish (imitation learning)
-
-"Học phải có thầy": tự chơi không thì mạng tiến chậm (mất hàng nghìn iteration
-mới biết nhìn nước ăn quân). `teacher.py` dùng **Stockfish** để chấm bài các
-vị trí self-play, mạng học bắt chước thầy — vẫn tự chơi, tự học như cũ, thầy
-chỉ thêm tín hiệu chất lượng cao (kiểu Expert Iteration).
-
-### Cài thầy (1 lần)
-
-```powershell
-# Tải bản chính thức từ GitHub release của Stockfish (vd sf_19):
-# https://github.com/official-stockfish/Stockfish/releases
-# Giải nén file exe vào thư mục stockfish/ (đã nằm trong .gitignore)
-```
-
-### Chạy
-
-```powershell
-# Mẻ khởi động: chơi nhanh vài ván, thầy chấm 600 vị trí rồi train
-python teacher.py --positions 600 --games 6
-
-# Huấn luyện có thầy (mỗi 3 iteration, thầy chấm 64 vị trí từ ván vừa chơi)
-python train.py --resume-from checkpoints/latest.pt --save-buffer `
-  --teacher-stockfish stockfish/stockfish.exe --teacher-every 3 `
-  --teacher-positions 64 --teacher-depth 12
-```
-
-### Thầy chấm như thế nào
-
-- Lấy ngẫu nhiên `teacher_positions` vị trí trong các ván self-play vừa chơi.
-- Stockfish phân tích `depth=12` (tuning bằng `--teacher-depth`), `multipv=4`.
-- **Policy target** = softmax trên điểm centipawn (`teacher_tau=50`) của 4 nước
-  tốt nhất thầy tìm được → mạng học "nước nào hay theo thầy".
-- **Value target** = `tanh(cp / 400)`: ±100cp ≈ 0,24 · ±400cp ≈ 0,76 ·
-  chiếu hết ≈ ±1 → đánh giá của thầy, quy về bên đang đi.
-- Ví dụ được nạp vào **cùng replay buffer**, huấn luyện bằng đúng loss cũ
-  (CE + MSE) — không cần thay đổi gì khác.
-
-| Tham số | Ý nghĩa | Mặc định |
-|---------|---------|---------|
-| `teacher_stockfish` | đường dẫn exe (`""` = tắt) | `""` |
-| `teacher_every` | mỗi N iteration gọi thầy | 0 (tắt) |
-| `teacher_positions` | vị trí chấm mỗi lần gọi | 64 |
-| `teacher_depth` | độ sâu thầy suy nghĩ | 12 |
-| `teacher_multipv` | số nước tốt nhất thầy gợi ý | 4 |
-| `teacher_tau` | nhiệt độ softmax (cp) cho policy | 50 |
-| `teacher_value_scale` | cp chia để ra value (`tanh(cp/scale)`) | 400 |
-
-> Lưu ý: máy yếu thì giảm `teacher_depth` xuống 10–11 hoặc tăng
-> `teacher_every` lên 5–10. Thầy tốn CPU cả trong lúc self-play chạy —
-> nếu máy chỉ có 4 nhân, giữ `Threads=2` cho Stockfish như mặc định.
+- Tăng `num_simulations` khi đánh trong `brain.html` (40 → 100+) → nhìn sâu
+  hơn, thấy mate-in-3/fork/pin.
+- Thầy depth 12–14, dày hơn; thêm data ván thật (càng nhiều càng tốt —
+  script nhận nhiều `--data` một lúc).
+- Bài tập cờ tàn riêng (endgame tablebase-style) — hiện chưa có.
+- Đấu với engine bên ngoài qua UCI để đo trình độ thật (Elo khách quan).
+- Lịch sử huấn luyện chi tiết: xem `git log` — mỗi mẻ train/export đều là
+  một commit riêng với số liệu trong message.
