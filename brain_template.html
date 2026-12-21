@@ -35,10 +35,29 @@
   .eval-track { height:14px; background:#333; border:1px solid #555; border-radius:7px; overflow:hidden; }
   #evalFill { height:100%; background:#e8e8e8; width:50%; transition:width .3s; }
   #evalLabel { font-size:13px; color:#bbb; margin:4px 0 10px; }
-  #promoBox { display:none; margin:6px 0 10px; }
-  #promoBox button { font-size:26px; padding:4px 10px; }
-  #moves { height:240px; overflow:auto; background:#26262c; border:1px solid #444;
+  #promoBackdrop { display:none; position:fixed; inset:0; z-index:49;
+                   background:rgba(0,0,0,.45); }
+  #promoBox { display:none; position:fixed; left:50%; top:38%;
+              transform:translate(-50%,-50%); z-index:50;
+              background:#2c2c34; border:2px solid #7ee787; border-radius:12px;
+              padding:16px 22px; box-shadow:0 10px 36px rgba(0,0,0,.65);
+              text-align:center; font-size:15px; color:#eee; }
+  #promoBox .ph { font-weight:600; margin-bottom:10px; color:#7ee787; }
+  #promoBox button { font-size:34px; padding:6px 14px; margin:0 5px;
+                     background:#3a3a44; color:#eee; border:1px solid #666;
+                     border-radius:8px; cursor:pointer; }
+  #promoBox button:hover { background:#4a4a58; }
+  #moves { height:150px; overflow:auto; background:#26262c; border:1px solid #444;
            border-radius:6px; padding:8px; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+  #think { height:210px; overflow:auto; background:#17171c; border:1px solid #3d4450;
+           border-radius:6px; padding:8px 10px; margin-top:8px;
+           font-family:ui-monospace,Consolas,monospace; font-size:12.5px; line-height:1.6; }
+  .think-head { color:#8fa7ff; font-weight:600; margin-bottom:4px;
+                font-family:system-ui,"Segoe UI",sans-serif; font-size:13px; }
+  .tline { white-space:pre-wrap; word-break:break-word; color:#c8c8d2; }
+  .tline.hl { color:#7ee787; font-weight:600; }
+  .tline.dim { color:#8b8b96; }
+  .tline.live { color:#ffd479; }
   .small { color:#8b8b96; font-size:12.5px; margin-top:10px; line-height:1.5; }
 </style>
 </head>
@@ -68,10 +87,16 @@
       <button id="newBtn">♟ Ván mới</button>
       <button id="undoBtn">↩ Hoàn nước</button>
     </div>
-    <div id="promoBox">Phong tốt thành:
+    <div>
+      <label><input type="checkbox" id="thinkChk" checked> Hiện dòng suy luận khi AI nghĩ</label>
+    </div>
+    <div id="promoBackdrop"></div>
+    <div id="promoBox"><div class="ph">♜ Phong tốt thành:</div>
       <button data-p="q">♕</button><button data-p="r">♖</button><button data-p="b">♗</button><button data-p="n">♘</button>
+      <div class="phint" style="margin-top:8px;color:#8b8b96;font-size:12.5px">Bấm nền để hủy</div>
     </div>
     <div id="moves"></div>
+    <div id="think"><div class="think-head">🧠 Dòng suy luận</div><div id="thinkLog"></div></div>
     <div class="small">File HTML duy nhất: trọng số mạng neural (gộp BatchNorm, lượng tử int16) +
       bộ luật cờ và MCTS tự chứa, không cần mạng/PyTorch. Đổi checkpoint thì chạy lại
       <code>python export_html.py</code>.</div>
@@ -404,7 +429,7 @@ function moveToIndex(m, s){
   return m.from*73 + plane;
 }
 
-/* ============ MCTS thu gọn cho trình duyệt ============ */
+/* ============ MCTS thu gọn cho trình duyệt (chia lát -> suy luận mượt) ============ */
 function expandInfo(s){
   const legal = legalMoves(s);
   if (legal.length === 0) return { legal, terminal: inCheck(s) ? -1 : 0 };
@@ -416,8 +441,37 @@ function mkNode(state, prior, move, parent){
            term: undefined, legal: null };
 }
 function nodeQ(n){ return n.N > 0 ? n.W/n.N : 0; }
-function runMcts(rootState, sims){
-  const root = mkNode(rootState, 0, null, null);
+function topChildren(root, k){
+  return root.children.slice().sort((a,b) => b.N - a.N).slice(0, k);
+}
+function pvString(root, n){
+  const parts = []; let node = root;
+  for (let i=0;i<n;i++){
+    let best = null;
+    for (const ch of node.children) if (!best || ch.N > best.N) best = ch;
+    if (!best || best.N === 0) break;
+    parts.push(moveUci(best.move)); node = best;
+  }
+  return parts.join(' ');
+}
+/* Tìm nước đi. onTick(i, root, sims) gọi theo lát để ghi dòng suy luận
+   rồi nhường event loop (UI không bị treo). */
+async function searchMove(s, onTick){
+  const legal = legalMoves(s);
+  if (legal.length === 0) return { move: null, legal, root: null, mode: 'none' };
+  const mode = document.getElementById('modeSel').value;
+  if (mode === 'policy'){
+    const fwd = forward(encode(s));
+    let best = null, bestLogit = -Infinity;
+    for (const m of legal){
+      const v = fwd.logits[moveToIndex(m, s)];
+      if (v > bestLogit){ bestLogit = v; best = m; }
+    }
+    return { move: best, legal, root: null, mode: 'policy', fwd };
+  }
+  const sims = parseInt(mode, 10) || 16;
+  const root = mkNode(s, 0, null, null);
+  const CHUNK = Math.max(4, Math.round(sims/10));
   for (let i=0;i<sims;i++){
     let node = root;
     while (node.children.length > 0){
@@ -449,25 +503,66 @@ function runMcts(rootState, sims){
     }
     let v = value, cur = node;
     while (cur){ cur.W += v; cur.N++; v = -v; cur = cur.parent; }
+    if (onTick && ((i+1) % CHUNK === 0 || i === sims-1)){
+      onTick(i+1, root, sims);
+      await tick();
+    }
   }
   let best = null;
   for (const ch of root.children) if (!best || ch.N > best.N) best = ch;
-  return best ? best.move : null;
+  return { move: best ? best.move : legal[0], legal, root, mode: 'mcts', sims };
 }
-function chooseAiMove(s){
-  const legal = legalMoves(s);
-  if (legal.length === 0) return null;
-  const mode = document.getElementById('modeSel').value;
-  if (mode === 'policy'){
-    const fwd = forward(encode(s));
-    let best = null, bestLogit = -Infinity;
-    for (const m of legal){
-      const v = fwd.logits[moveToIndex(m, s)];
-      if (v > bestLogit){ bestLogit = v; best = m; }
-    }
-    return best;
+
+/* ============ Dòng suy luận (kiểu "think" của LLM) ============ */
+const thinkBox = document.getElementById('think');
+const thinkLog = document.getElementById('thinkLog');
+function thinkReset(){ thinkLog.innerHTML = ''; }
+function thinkAdd(txt, cls){
+  const d = document.createElement('div');
+  d.className = 'tline' + (cls ? ' ' + cls : '');
+  d.textContent = txt;
+  thinkLog.appendChild(d);
+  thinkBox.scrollTop = thinkBox.scrollHeight;
+  return d;
+}
+const sec = t0 => ((performance.now()-t0)/1000).toFixed(1) + 's';
+const PIECE_VN = { P:'tốt', N:'mã', B:'tượng', R:'xe', Q:'hậu', K:'vua' };
+function finishThink(s, res, t0){
+  const m = res.move;
+  if (!m){ thinkAdd('✖ Không tìm được nước hợp lệ.', 'dim'); return; }
+  if (res.mode === 'policy'){
+    const fwd = res.fwd || forward(encode(s));
+    const scored = res.legal.map(x => ({ m:x, lg:fwd.logits[moveToIndex(x,s)] }))
+      .sort((a,b) => b.lg - a.lg);
+    thinkAdd(`⚡ Policy thuần: chọn ${moveUci(m)} (${sec(t0)}) — logit cao nhất `
+      + `trong ${res.legal.length} nước hợp lệ.`, 'hl');
+    thinkAdd('   Top-5: ' + scored.slice(0,5)
+      .map(x => `${moveUci(x.m)} ${x.lg.toFixed(2)}`).join(', '), 'dim');
+    return;
   }
-  return runMcts(s, parseInt(mode, 10) || 16) || legal[0];
+  const tops = topChildren(res.root, 3);
+  const bestN = tops[0] ? tops[0].N : 0;
+  const pct = Math.round(100 * bestN / Math.max(1, res.root.N));
+  thinkAdd(`✅ Chọn ${moveUci(m)} sau ${sec(t0)} — ${bestN}/${res.root.N} lượt `
+    + `chọn (${pct}%)`, 'hl');
+  const capSq = s.b[m.to];
+  const after = applyMove(s, m);
+  const notes = [];
+  if (m.castle) notes.push(m.castle === 'K' ? 'nhập thành' : 'nhập thành dài');
+  if (capSq !== '.') notes.push('ăn ' + (PIECE_VN[capSq.toUpperCase()] || 'quân'));
+  if (m.epCapture) notes.push('ăn tốt qua đường');
+  if (m.promo) notes.push('phong thành ' + m.promo.toUpperCase());
+  if (inCheck(after)) notes.push('gây CHIẾU');
+  if (notes.length) thinkAdd('   ' + notes.join(', ') + '.', 'dim');
+  const vw = evalWhite(s);
+  thinkAdd('   Đánh giá: ' + (vw>=0?'+':'') + vw.toFixed(2) +
+    ' (theo Trắng) — ' + (vw>0.15?'Trắng tốt hơn':vw<-0.15?'Đen tốt hơn':'cân bằng') +
+    ' | ' + materialText(), 'dim');
+  if (tops.length > 1)
+    thinkAdd('   Ứng viên: ' + tops.map(c =>
+      `${moveUci(c.move)} N=${c.N} Q=${nodeQ(c).toFixed(2)}`).join('   '), 'dim');
+  const pv = pvString(res.root, 6);
+  if (pv) thinkAdd('   Đường đi dự kiến (PV): ' + pv, 'dim');
 }
 
 /* ============ Giao diện ============ */
@@ -485,6 +580,7 @@ let lastMove = null;
 let selected = -1;
 let selectedMoves = [];
 let aiThinking = false;
+let aiToken = 0;            // tăng khi reset ván -> bỏ kết quả AI đang tính dở
 let pendingPromo = null;
 const evalCache = new Map();
 
@@ -571,23 +667,53 @@ function render(){
   return res;
 }
 let moveLog = [];
+function showPromo(){
+  document.getElementById('promoBackdrop').style.display = 'block';
+  document.getElementById('promoBox').style.display = 'block';
+}
+function hidePromo(){
+  document.getElementById('promoBackdrop').style.display = 'none';
+  document.getElementById('promoBox').style.display = 'none';
+}
 function doMove(m){
   state = applyMove(state, m);
   history.push(cloneState(state));
   moveLog.push(moveUci(m));
   lastMove = m; selected = -1; selectedMoves = []; pendingPromo = null;
-  document.getElementById('promoBox').style.display = 'none';
+  hidePromo();
   const res = render();
   if (!res.over && state.turn !== humanTurn() && !aiThinking) scheduleAi();
 }
 function scheduleAi(){
   if (!L) return;
   aiThinking = true; render();
-  setTimeout(() => {
-    const m = chooseAiMove(state);
+  const token = ++aiToken;
+  const wantThink = document.getElementById('thinkChk').checked;
+  if (wantThink) thinkReset();
+  const t0 = performance.now();
+  if (wantThink){
+    const mode = document.getElementById('modeSel').value;
+    const legal = legalMoves(state);
+    thinkAdd(mode === 'policy'
+      ? '⚡ Chế độ Policy: chọn thẳng nước có logit cao nhất (không tìm kiếm).'
+      : `🔍 MCTS ${mode} lượt — ${legal.length} nước hợp lệ`, 'dim');
+  }
+  const live = wantThink ? thinkAdd('🧠 Phân tích thế cờ…', 'live') : null;
+  const onTick = wantThink ? (i, root, sims) => {
+    if (token !== aiToken) return;
+    const tops = topChildren(root, 3);
+    const desc = tops.length
+      ? tops.map(c => `${moveUci(c.move)} ${c.N} lượt (Q ${nodeQ(c).toFixed(2)})`).join(' | ')
+      : 'chưa có nước thăm dò';
+    live.textContent = `⏳ Đã suy luận ${i}/${sims} lượt (${sec(t0)}) — dẫn đầu: ${desc}`;
+    thinkBox.scrollTop = thinkBox.scrollHeight;
+  } : null;
+  searchMove(state, onTick).then(res => {
+    if (token !== aiToken) return;   // ván mới/hoàn nước giữa chừng -> bỏ
     aiThinking = false;
-    if (m) doMove(m); else render();
-  }, 60);
+    if (wantThink && res.move) finishThink(state, res, t0);
+    if (res.move) doMove(res.move); else render();
+  });
 }
 boardEl.addEventListener('click', ev => {
   const btn = ev.target.closest('[data-sq]');
@@ -598,7 +724,7 @@ boardEl.addEventListener('click', ev => {
   const sq = +btn.dataset.sq;
   if (selected >= 0){
     const cand = selectedMoves.filter(m => m.to === sq);
-    if (cand.length > 1){ pendingPromo = cand; document.getElementById('promoBox').style.display = 'block'; return; }
+    if (cand.length > 1){ pendingPromo = cand; showPromo(); return; }
     if (cand.length === 1){ doMove(cand[0]); return; }
   }
   const p = state.b[sq];
@@ -615,12 +741,19 @@ document.getElementById('promoBox').addEventListener('click', ev => {
   pendingPromo = null;
   doMove(m);
 });
+/* Bấm nền tối = hủy lựa chọn phong (vẫn giữ selected để chọn lại) */
+document.getElementById('promoBackdrop').addEventListener('click', () => {
+  pendingPromo = null;
+  hidePromo();
+});
 document.getElementById('newBtn').addEventListener('click', () => {
+  aiToken++;                      // bỏ kết quả AI đang tính dở (nếu có)
   humanWhite = document.getElementById('colorSel').value === 'white';
   state = startState(); history = [cloneState(state)]; moveLog = [];
   lastMove = null; selected = -1; selectedMoves = []; pendingPromo = null; aiThinking = false;
   evalCache.clear();
-  document.getElementById('promoBox').style.display = 'none';
+  if (document.getElementById('thinkChk').checked) thinkReset();
+  hidePromo();
   render();
   if (state.turn !== humanTurn()) scheduleAi();
 });
@@ -633,7 +766,7 @@ document.getElementById('undoBtn').addEventListener('click', () => {
     if (state.turn === humanTurn()) break;
   }
   selected = -1; selectedMoves = []; pendingPromo = null; lastMove = null;
-  document.getElementById('promoBox').style.display = 'none';
+  hidePromo();
   render();
 });
 

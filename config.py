@@ -93,6 +93,10 @@ class Config:
     teacher_value_scale: float = 400.0  # value = tanh(cp/400): ±100cp≈0.24, ±400≈0.76
     teacher_repeat: int = 1      # nhân bản mỗi ví dụ thầy (ví dụ ×N vào buffer =
                                  # tăng trọng số "học bắt chước", không tốn CPU thầy)
+    teacher_pv_moves: int = 10   # thầy chấm CẢ CHUỖI N nước đầu của PV (không chỉ
+                                 # nước đầu): vị trí dọc theo đường PV nhận policy
+                                 # one-hot đúng y chang nước thầy đi + value đổi
+                                 # dấu mỗi nước. 0 = tắt (chỉ nước đầu như cũ)
 
     # ---- Hệ thống --------------------------------------------------------
     device: str = "cpu"

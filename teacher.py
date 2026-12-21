@@ -7,6 +7,10 @@ các ván self-play vừa chơi:
   - policy target = softmax trên điểm centipawn (temperature `teacher_tau`)
     của `teacher_multipv` nước tốt nhất thầy tìm được
   - value target  = tanh(cp / `teacher_value_scale`) theo bên đang đi
+  - CHUỖI PV (`teacher_pv_moves`, mặc định 10): lấy đường tốt nhất thầy
+    tìm được và dạy mạng TỪNG vị trí dọc theo đó — policy = one-hot đúng y
+    chang nước thầy đi, value = value gốc đổi dấu mỗi nước. Nhờ đó mạng học
+    được cả kế hoạch 10 nước chứ không chỉ nước đầu.
 
 Ví dụ cp: ±100 ~ 0.24, ±400 ~ 0.76, chiếu hết/thiếu quân ~ ±1.
 
@@ -33,7 +37,7 @@ try:
 except Exception:
     pass
 
-from chess_game import POLICY_SIZE, move_to_index
+from chess_game import POLICY_SIZE, board_to_input, encode_board, move_to_index
 from config import Config
 from network import ChessNet
 from self_play import play_game
@@ -50,12 +54,23 @@ def open_engine(config) -> chess.engine.SimpleEngine:
     return eng
 
 
-def label_positions(engine, positions, config) -> list:
-    """Chấm `positions` (list[(board, planes)]) -> list example đã có nhãn thầy."""
+def label_positions(engine, positions, config) -> tuple[list, int]:
+    """Chấm `positions` (list[(board, planes)]) -> (list example, số ví dụ chuỗi PV).
+
+    Vị trí gốc: policy = softmax trên `teacher_multipv` nước (như cũ).
+    Nếu `teacher_pv_moves >= 2`: lấy đường PV tốt nhất của thầy và tạo thêm
+    ví dụ cho TỪNG vị trí dọc theo đó — policy = one-hot đúng y chang nước
+    thầy đi, value = value gốc đổi dấu sau mỗi nước (đổi bên đang đi).
+    """
     tau = float(config.teacher_tau)
     vscale = float(config.teacher_value_scale)
     depth = int(config.teacher_depth)
+    pv_moves = int(getattr(config, "teacher_pv_moves", 0))
+    use_rep = bool(getattr(config, "use_repetition_plane", False))
+    ext = bool(getattr(config, "extended_state", False))
+    hist = int(getattr(config, "history", 1))
     examples = []
+    n_chain = 0
     for board, planes in positions:
         if board.is_game_over():
             continue
@@ -96,7 +111,38 @@ def label_positions(engine, positions, config) -> list:
             policy[move_to_index(mv, board)] += wi
         value = float(np.tanh(cps.max() / vscale))
         examples.append((planes, policy, value))
-    return examples
+
+        # ---- Chuỗi PV: mạng học ĐÚNG Y CHANG N nước tiếp theo của thầy ----
+        if pv_moves >= 2:
+            best_pv = None
+            for info in infos:  # infos[0] = multipv 1 = đường tốt nhất
+                pv = info.get("pv") or []
+                if pv and pv[0] in board.legal_moves:
+                    best_pv = pv
+                    break
+            if best_pv:
+                b2 = board.copy()
+                if best_pv[0] not in b2.legal_moves:
+                    best_pv = None
+                else:
+                    b2.push(best_pv[0])
+                if best_pv:
+                    # raw = lịch sử TRƯỚC vị trí b2 hiện tại (board_to_input
+                    # tự append position hiện tại -> không được để trùng)
+                    raw = [encode_board(board, use_rep, ext)]
+                    for idx in range(1, min(pv_moves, len(best_pv))):
+                        mv = best_pv[idx]
+                        if b2.is_game_over() or mv not in b2.legal_moves:
+                            break
+                        planes_k = board_to_input(b2, raw, hist, use_rep, ext)
+                        pol = np.zeros(POLICY_SIZE, dtype=np.float64)
+                        pol[move_to_index(mv, b2)] = 1.0  # y chang nước thầy đi
+                        val_k = value if idx % 2 == 0 else -value  # đổi bên -> đổi dấu
+                        examples.append((planes_k, pol, val_k))
+                        n_chain += 1
+                        raw.append(encode_board(b2, use_rep, ext))
+                        b2.push(mv)
+    return examples, n_chain
 
 
 def run_teacher_phase(positions, buffer: ReplayBuffer, config) -> dict | None:
@@ -107,13 +153,13 @@ def run_teacher_phase(positions, buffer: ReplayBuffer, config) -> dict | None:
     sample = random.sample(positions, k)
     engine = open_engine(config)
     try:
-        examples = label_positions(engine, sample, config)
+        examples, n_chain = label_positions(engine, sample, config)
     finally:
         engine.quit()
     if not examples:
         return None
     buffer.extend(examples * max(1, int(getattr(config, "teacher_repeat", 1))))
-    return {"cham": len(examples), "of": k,
+    return {"cham": len(examples), "of": k, "pv": n_chain,
             "depth": config.teacher_depth, "multipv": config.teacher_multipv,
             "xN": max(1, int(getattr(config, "teacher_repeat", 1)))}
 
@@ -143,6 +189,9 @@ def main() -> None:
     ap.add_argument("--multipv", type=int, default=None)
     ap.add_argument("--repeat", type=int, default=None,
                     help="nhân bản ví dụ thầy (tăng trọng số học bắt chước)")
+    ap.add_argument("--pv-moves", type=int, default=None,
+                    help="thầy chấm cả chuỗi N nước đầu của PV "
+                         "(mạng học y chang từng nước; 0 = chỉ nước đầu)")
     args = ap.parse_args()
 
     ck = load_checkpoint(args.checkpoint)
@@ -155,6 +204,8 @@ def main() -> None:
         config.teacher_multipv = args.multipv
     if args.repeat is not None:
         config.teacher_repeat = args.repeat
+    if args.pv_moves is not None:
+        config.teacher_pv_moves = args.pv_moves
 
     torch.set_num_threads(config.num_threads)
     model = ChessNet(config)
@@ -178,11 +229,13 @@ def main() -> None:
     k = min(args.positions, len(positions))
     engine = open_engine(config)
     try:
-        examples = label_positions(engine, random.sample(positions, k), config)
+        examples, n_chain = label_positions(engine, random.sample(positions, k),
+                                            config)
     finally:
         engine.quit()
     buffer.extend(examples * max(1, int(config.teacher_repeat)))
-    print(f"  da cham {len(examples)}/{k} vi tri (x{config.teacher_repeat}) "
+    print(f"  da cham {len(examples)}/{k} vi tri (x{config.teacher_repeat}, "
+          f"trong do {n_chain} vi tri chuoi PV {config.teacher_pv_moves} nuoc) "
           f"-> buffer {len(buffer)}")
 
     stats = train_epochs(model, optimizer, buffer, config, ck["iteration"])
