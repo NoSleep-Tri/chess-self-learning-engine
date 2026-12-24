@@ -68,7 +68,26 @@ class ChessNet(nn.Module):
     @torch.no_grad()
     def predict(self, planes: np.ndarray) -> tuple[np.ndarray, float]:
         """Inference 1 vị trí. Trả về (logits 4672, value)."""
-        self.eval()
-        t = torch.from_numpy(planes).unsqueeze(0).to(next(self.parameters()).device)
-        policy, value = self(t)
+        if self.training:            # chỉ gọi eval() 1 lần, không mỗi predict
+            self.eval()
+        with torch.inference_mode():
+            t = torch.from_numpy(planes).unsqueeze(0).to(
+                next(self.parameters()).device)
+            policy, value = self(t)
         return policy.cpu().numpy()[0], float(value.item())
+
+    @torch.no_grad()
+    def predict_batch(self, planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Inference N vị trí trong 1 lượt forward (MCTS dùng khi mcts_batch>1).
+
+        planes: (N, C, 8, 8) float32 -> (logits (N,4672), values (N,)).
+        Batch lớn hơn = lợi thế CPU: mỗi lượt forward amortize overhead
+        Python/torch, thay vì N lượt predict đơn lẻ ~5ms mỗi lượt.
+        """
+        if self.training:
+            self.eval()
+        with torch.inference_mode():
+            t = torch.from_numpy(planes).float().to(
+                next(self.parameters()).device)
+            policy, value = self(t)
+        return policy.cpu().numpy(), value.cpu().numpy()

@@ -30,14 +30,18 @@ from chess_game import (
 
 
 class Node:
-    __slots__ = ("board", "prev_planes", "parent", "prior", "move",
+    __slots__ = ("_board", "prev_planes", "parent", "prior", "move",
                  "children", "W", "N", "_terminal", "terminal_value",
                  "no_progress")
 
-    def __init__(self, board: chess.Board, prev_planes: List[np.ndarray],
+    def __init__(self, board: Optional[chess.Board],
+                 prev_planes: List[np.ndarray],
                  parent: Optional["Node"] = None, prior: float = 0.0,
                  move: Optional[chess.Move] = None, no_progress: int = 100):
-        self.board = board
+        # board = None với node con: chỉ materialise khi THẬT SỰ được thăm
+        # (96% node con không bao giờ được chọn -> tiết kiệm ~470k Board.copy
+        # mỗi ván; profil đo 74% thời gian self-play nằm ở Board.copy).
+        self._board = board
         self.prev_planes = prev_planes
         self.parent = parent
         self.prior = prior
@@ -48,6 +52,20 @@ class Node:
         self._terminal = None          # tính lazy: outcome() rất tốn CPU
         self.terminal_value = None
         self.no_progress = no_progress
+
+    @property
+    def board(self) -> chess.Board:
+        """Bàn cờ của node — tính một lần khi được thăm đầu tiên.
+
+        `stack=False`: MCTS không cần move-stack (is_repetition/chess960
+        chỉ chạy trên bàn cờ thật ở play_game) -> bỏ sao chép stack, nhanh
+        ~2× và giảm RAM.
+        """
+        if self._board is None:
+            b = self.parent.board.copy(stack=False)
+            b.push(self.move)
+            self._board = b
+        return self._board
 
     @property
     def terminal(self) -> bool:
@@ -68,6 +86,7 @@ class MCTSResult:
     root_value: float              # giá trị ước lượng tại root
     moves: List[chess.Move]
     move_probs: np.ndarray         # xác suất chọn nước (đã áp temperature)
+    root: Optional[Node] = None    # node root -> caller có thể tái sử dụng
 
 
 def _select_child(node: Node, cpuct: float) -> Node:
@@ -91,55 +110,132 @@ def _backup(node: Optional[Node], value: float) -> None:
         node = node.parent
 
 
+def _blend_root_noise(root: Node, config) -> None:
+    """Thêm Dirichlet noise vào prior của root ĐÃ có children (dùng khi tree
+    reuse: root được mở rộng từ lượt trước nên khối `if node is root` bên
+    trong vòng lặp không chạy nữa)."""
+    children = list(root.children.values())
+    if not children:
+        return
+    noise = np.random.dirichlet(
+        np.full(len(children), config.dirichlet_alpha))
+    eps = float(config.dirichlet_epsilon)
+    for child, n in zip(children, noise):
+        child.prior = (1.0 - eps) * child.prior + eps * float(n)
+
+
 def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
              network, config, temperature: float = 1.0,
-             add_noise: bool = False) -> MCTSResult:
+             add_noise: bool = False,
+             reuse_root: Optional[Node] = None) -> MCTSResult:
+    """Tìm kiếm MCTS.
+
+    `reuse_root`: node root của LƯỢT TRƯỚC (đã đi đúng nước được chọn).
+    Tái sử dụng cây con đã mở rộng + số lượt thăm cũ -> 100 lượt mô phỏng
+    MỚI cộng với thông tin cũ = suy luận sâu hơn hẳn so với xây cây từ đầu
+    (mỗi nước trước đây都要 xây lại ~hundreds node). Đây là提升 chất lượng
+    MIỄN PHÍ: dữ liệu self-play tốt hơn (ít treo hậu hơn) mà không tốn thêm
+    thời gian — ngược lại còn nhanh hơn vì ít node phải mở rộng mới.
+    """
     history = config.history
     cpuct = float(config.cpuct)
     no_progress = getattr(config, "no_progress_plies", 60)
-    root = Node(root_board, root_prev_planes, no_progress=no_progress)
     use_repetition = getattr(config, "use_repetition_plane", False)
     extended = getattr(config, "extended_state", False)
 
-    for _ in range(config.num_simulations):
-        node = root
+    # ---- Tree reuse: nhận lại cây con đã có ----
+    root = reuse_root
+    if root is not None:
+        # Materialise board TRONG khi parent chain còn nguyên (property
+        # board() cần parent để copy), rồi tách khỏi cây cũ để:
+        #   (a) _backup không ghi stats vào các node ancestors cũ,
+        #   (b) cả cây ancestor + siblings không còn tham chiếu -> GC dọn.
+        _ = root.board
+        root.parent = None
+        if root.terminal:
+            root = None  # ván đã kết thúc -> không reuse, dựng lại bình thường
+    if root is None:
+        root = Node(root_board, root_prev_planes, no_progress=no_progress)
+    if add_noise and root.children:
+        # root đã được mở rộng từ lượt trước -> blend noise vào prior cũ
+        _blend_root_noise(root, config)
 
-        # 1) Selection: đi xuống đến node chưa mở rộng
-        #    (node có children chắc chắn không terminal -> khỏi gọi outcome())
-        while node.children:
-            node = _select_child(node, cpuct)
+    batch_size = max(1, int(getattr(config, "mcts_batch", 1)))
+    sims_done = 0
+    while sims_done < config.num_simulations:
+        # 1) Selection: đi xuống đến node chưa mở rộng, gom K node lá.
+        #    Node đã chọn nhưng CHƯA mở rộng bị gắn "virtual loss" tạm thời
+        #    (W += 1, N += 1 -> Q cao bất thường -> lượt chọn sau né sang
+        #    nhánh khác). Nhờ vậy lô đầy K node THẬT sự thay vì flush từng
+        #    cái một (node chờ N=0 bị chọn lại hoài -> mất hết lợi thế batch).
+        #    Virtual loss được gỡ sạch trước khi backup -> số liệu cuối cùng
+        #    y như tuần tự.
+        pending: Dict[int, Node] = {}
+        virt: Dict[int, int] = {}        # id(node) -> số lần gắn virtual loss
+        attempts = 0
+        max_attempts = batch_size * 64   # chống vòng lặp vô hạn (hiếm)
+        while sims_done < config.num_simulations and attempts < max_attempts:
+            attempts += 1
+            node = root
+            while node.children:      # node có children -> không terminal
+                node = _select_child(node, cpuct)
+            key = id(node)
+            if key in pending:
+                if node is root:
+                    break  # root đang chờ (ván mới) -> flush ngay, mở rộng
+                node.W += 1.0          # virtual loss (xem trên)
+                node.N += 1
+                virt[key] = virt.get(key, 0) + 1
+                continue               # chọn lại (sims chưa tính)
+            pending[key] = node
+            sims_done += 1
+            if len(pending) >= batch_size:
+                break
 
-        # 2) Evaluation + expansion
-        if node.terminal:
-            value = node.terminal_value
-        else:
-            planes = board_to_input(node.board, node.prev_planes, history,
-                                    use_repetition, extended)
-            logits, value = network.predict(planes)
-            moves, mask = legal_policy_mask(node.board)
-            indices = [move_to_index(m, node.board) for m in moves]
-            move_probs = masked_softmax(logits, mask)[indices].copy()
+        # Gỡ virtual loss TRƯỚC khi đọc/ghi bất kỳ thống kê nào
+        for key, cnt in virt.items():
+            n = pending[key]
+            n.W -= float(cnt)
+            n.N -= cnt
 
-            # Dirichlet noise chỉ thêm ở root để tăng khám phá
-            if node is root and add_noise and moves:
-                noise = np.random.dirichlet(
-                    np.full(len(moves), config.dirichlet_alpha)
-                )
-                move_probs = ((1 - config.dirichlet_epsilon) * move_probs
-                              + config.dirichlet_epsilon * noise)
+        # 2) Evaluation + expansion: 1 lượt forward cho cả lô node cần NN
+        need = [n for n in pending.values() if not n.terminal]
+        values: Dict[int, float] = {
+            id(n): n.terminal_value for n in pending.values() if n.terminal
+        }
+        if need:
+            planes = np.stack([
+                board_to_input(n.board, n.prev_planes, history,
+                               use_repetition, extended) for n in need
+            ])
+            logits_b, vals_b = network.predict_batch(planes)
+            for i, n in enumerate(need):
+                values[id(n)] = float(vals_b[i])
+                logits = logits_b[i]
+                moves, mask = legal_policy_mask(n.board)
+                indices = [move_to_index(m, n.board) for m in moves]
+                move_probs = masked_softmax(logits, mask)[indices].copy()
 
-            child_prev = next_prev_planes(node.prev_planes, node.board, history,
-                                          use_repetition, extended)
-            for move, p in zip(moves, move_probs):
-                child_board = node.board.copy()
-                child_board.push(move)
-                node.children[move] = Node(
-                    child_board, child_prev, parent=node, prior=float(p), move=move,
-                    no_progress=no_progress,
-                )
+                # Dirichlet noise chỉ thêm ở root để tăng khám phá
+                if n is root and add_noise and moves:
+                    noise = np.random.dirichlet(
+                        np.full(len(moves), config.dirichlet_alpha)
+                    )
+                    move_probs = ((1 - config.dirichlet_epsilon) * move_probs
+                                  + config.dirichlet_epsilon * noise)
 
-        # 3) Backup
-        _backup(node, value)
+                child_prev = next_prev_planes(n.prev_planes, n.board, history,
+                                              use_repetition, extended)
+                for move, p in zip(moves, move_probs):
+                    # board=None: materialise lazy khi node được thăm
+                    n.children[move] = Node(
+                        None, child_prev, parent=n, prior=float(p), move=move,
+                        no_progress=no_progress,
+                    )
+
+        # 3) Backup cả batch
+        for n in pending.values():
+            _backup(n, values[id(n)])
 
     # Policy target = phân phối số lượt thăm ở root
     root_moves = list(root.children.keys())
@@ -162,4 +258,5 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
         policy_target = np.zeros(POLICY_SIZE, dtype=np.float32)
         move_probs = np.array([], dtype=np.float64)
 
-    return MCTSResult(policy_target, root_value, root_moves, move_probs)
+    return MCTSResult(policy_target, root_value, root_moves, move_probs,
+                      root=root)

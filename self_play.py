@@ -137,6 +137,7 @@ def play_game(network, config, collect_positions: bool = False):
     last_by_color = {chess.WHITE: None, chess.BLACK: None}
     seen_moves = defaultdict(int)
     ended_by_repetition = ended_by_cap = ended_by_fifty = False
+    prev_root = None   # node root của lượt trước -> tái sử dụng cây MCTS
 
     while True:
         if move_number >= config.max_plies:
@@ -157,6 +158,7 @@ def play_game(network, config, collect_positions: bool = False):
         result = run_mcts(
             board, prev_planes, network, config,
             temperature=temperature, add_noise=True,
+            reuse_root=prev_root,
         )
 
         use_repetition = getattr(config, "use_repetition_plane", False)
@@ -172,6 +174,11 @@ def play_game(network, config, collect_positions: bool = False):
             break
         move = _choose_move(board, result.moves, result.move_probs, seen, config,
                             last_by_color, seen_placement, seen_moves)
+
+        # Tree reuse: nước đi vừa chọn -> node con của root trở thành root
+        # tiếp theo (giữ nguyên N/W/prior đã thăm ở lượt trước).
+        prev_root = (result.root.children.get(move)
+                     if result.root is not None else None)
 
         prev_planes = next_prev_planes(prev_planes, board, config.history,
                                        use_repetition, extended)

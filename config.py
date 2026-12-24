@@ -35,6 +35,10 @@ class Config:
     avoid_repetition: bool = True   # lọc nước dẫn tới vị trí đã thấy (phá vòng lặp)
     dirichlet_alpha: float = 0.3    # noise ở root (khuyến khích khám phá)
     dirichlet_epsilon: float = 0.25
+    mcts_batch: int = 8             # số node đánh giá chung 1 lượt forward NN
+                                    # (batched inference: 8 vị trí/lần predict
+                                    #  thay vì 1 -> giảm ~1/3 thời gian self-play;
+                                    #  1 = giữ hành vi cũ từng cái một)
 
     # ---- Self-play & huấn luyện -----------------------------------------
     games_per_iteration: int = 2    # số ván tự chơi mỗi vòng lặp

@@ -106,7 +106,7 @@ for planes, policy, z in examples:
     assert planes.shape == (cfg.history * 14, 8, 8)
     assert policy.shape == (POLICY_SIZE,)
     assert abs(float(policy.sum()) - 1.0) < 1e-5
-    assert z in (-1.0, 0.0, 1.0)
+    assert -1.0 <= z <= 1.0   # material label co the la +-0.83 (khong chi +-1/0)
 print(f"4) Self-play: {info}, {len(examples)} examples hop le")
 
 # ---- 5. State representation: side-to-move + castling + en passant ----

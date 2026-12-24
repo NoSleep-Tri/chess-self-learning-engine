@@ -46,8 +46,12 @@ from trainer import load_checkpoint, save_checkpoint
 # ---------------------------------------------------------------------------
 # Dữ liệu
 # ---------------------------------------------------------------------------
-def load_jsonl(path: str, config) -> tuple:
-    """Đọc JSONL -> (samples, fens): samples = list[(planes, policy, value, legal)]."""
+def load_jsonl(path: str, config, sparse: bool = False) -> tuple:
+    """Đọc JSONL -> (samples, fens): samples = list[(planes, policy, value, legal)].
+
+    sparse=True: policy = np.int32(chỉ số nước) thay vì vector one-hot 4672
+    (tiết kiệm ~37KB/vị trí -> 301k vị trí chỉ ~1.6GB thay vì ~12GB).
+    """
     samples = []
     fens = []
     bad_fen = bad_move = 0
@@ -88,8 +92,11 @@ def load_jsonl(path: str, config) -> tuple:
             planes = board_to_input(board, [], config.history,
                                     config.use_repetition_plane,
                                     config.extended_state)
-            policy = np.zeros(4672, dtype=np.float64)
-            policy[move_to_index(move, board)] = 1.0
+            if sparse:
+                policy = np.int32(move_to_index(move, board))
+            else:
+                policy = np.zeros(4672, dtype=np.float64)
+                policy[move_to_index(move, board)] = 1.0
             legal = np.array([move_to_index(mv, board)
                               for mv in board.legal_moves], dtype=np.int64)
             samples.append((planes, policy, value, legal))
@@ -191,7 +198,9 @@ def evaluate(model, samples, config, batch_size=512) -> dict:
         logits = logits.numpy()
         values = values.numpy().reshape(-1)
         for i, (_, policy, value, legal) in enumerate(batch):
-            target = int(np.argmax(policy))
+            # policy có thể là one-hot (dense) hoặc np.int32 chỉ số (sparse)
+            target = int(policy) if np.ndim(policy) == 0 \
+                else int(np.argmax(policy))
             legal_logits = logits[i][legal]
             target_logit = logits[i][target]
             rank = int((legal_logits > target_logit).sum()) + 1

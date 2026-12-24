@@ -48,19 +48,29 @@ def open_engine(config) -> chess.engine.SimpleEngine:
     if not config.teacher_stockfish:
         raise ValueError("chua dat teacher_stockfish (duong den exe Stockfish)")
     eng = chess.engine.SimpleEngine.popen_uci(config.teacher_stockfish)
-    # 2 luồng + 64MB hash: đủ mạnh cho depth 12-16 mà không "đói" CPU
-    # khỏi vòng self-play/train đang chạy song song.
-    eng.configure({"Threads": 2, "Hash": 64})
+    # 4 luồng + 128MB hash: teacher phase chạy SAU khi self-play xong (CPU
+    # rảnh) nên dùng nhiều luồng không tranh chấp; depth 16 + multipv 4 mất
+    # ~2.5s/vị trí với 2 luồng -> ~1.5s với 4 luồng.
+    eng.configure({"Threads": 4, "Hash": 128})
     return eng
 
 
-def label_positions(engine, positions, config) -> tuple[list, int]:
-    """Chấm `positions` (list[(board, planes)]) -> (list example, số ví dụ chuỗi PV).
+def label_positions(engine, positions, config) -> tuple[list, int, object]:
+    """Chấm `positions` (list[(board, planes)]) -> (list example, số ví dụ chuỗi PV, engine).
 
     Vị trí gốc: policy = softmax trên `teacher_multipv` nước (như cũ).
     Nếu `teacher_pv_moves >= 2`: lấy đường PV tốt nhất của thầy và tạo thêm
     ví dụ cho TỪNG vị trí dọc theo đó — policy = one-hot đúng y chang nước
     thầy đi, value = value gốc đổi dấu sau mỗi nước (đổi bên đang đi).
+
+    **Watchdog:** `Limit(time=30)` vừa giới hạn Stockfish dừng theo thời
+    gian, vừa khiến python-chess raise sau ~40s (cơ chế `_timeout_for`:
+    SimpleEngine.timeout=10 + limit.time). ĐÃ GẶP THẬT: 1 lần `analyse`
+    kẹt 6.5 giờ với `go depth 16` (desync UCI hiếm trên Windows, Stockfish
+    4 luồng full CPU không trả bestmove) -> freeze cả vòng huấn luyện.
+    Khi analyse raise (timeout/lỗi): quit engine cũ, mở engine mới, bỏ qua
+    vị trí đó. Engine trả về có thể KHÁC engine truyền vào ->
+    người gọi PHẢI quit engine trong kết quả trả về.
     """
     tau = float(config.teacher_tau)
     vscale = float(config.teacher_value_scale)
@@ -79,10 +89,22 @@ def label_positions(engine, positions, config) -> tuple[list, int]:
             continue
         mpv = max(1, min(int(config.teacher_multipv), n_legal))
         try:
-            infos = engine.analyse(board, chess.engine.Limit(depth=depth),
-                                   multipv=mpv)
+            # time=30: chặn tuyệt đối mọi trường hợp kẹt (xem docstring);
+            # bình thường depth 16 xong trong ~2s nên không đổi hành vi.
+            infos = engine.analyse(
+                board, chess.engine.Limit(depth=depth, time=30.0),
+                multipv=mpv)
         except Exception:
-            continue  # vị trí lỗi -> bỏ qua, không làm hỏng cả mẻ
+            # timeout watchdog / engine hỏng -> thay engine sạch, bỏ vị trí này
+            try:
+                engine.quit()
+            except Exception:
+                pass
+            try:
+                engine = open_engine(config)
+            except Exception:
+                break  # không mở được nữa -> dừng mẻ này
+            continue
         if isinstance(infos, dict):
             infos = [infos]
 
@@ -142,7 +164,7 @@ def label_positions(engine, positions, config) -> tuple[list, int]:
                         n_chain += 1
                         raw.append(encode_board(b2, use_rep, ext))
                         b2.push(mv)
-    return examples, n_chain
+    return examples, n_chain, engine
 
 
 def run_teacher_phase(positions, buffer: ReplayBuffer, config) -> dict | None:
@@ -153,9 +175,12 @@ def run_teacher_phase(positions, buffer: ReplayBuffer, config) -> dict | None:
     sample = random.sample(positions, k)
     engine = open_engine(config)
     try:
-        examples, n_chain = label_positions(engine, sample, config)
+        examples, n_chain, engine = label_positions(engine, sample, config)
     finally:
-        engine.quit()
+        try:
+            engine.quit()  # quit engine TRẢ VỀ (có thể đã thay trong label)
+        except Exception:
+            pass
     if not examples:
         return None
     buffer.extend(examples * max(1, int(getattr(config, "teacher_repeat", 1))))
@@ -229,10 +254,13 @@ def main() -> None:
     k = min(args.positions, len(positions))
     engine = open_engine(config)
     try:
-        examples, n_chain = label_positions(engine, random.sample(positions, k),
-                                            config)
+        examples, n_chain, engine = label_positions(
+            engine, random.sample(positions, k), config)
     finally:
-        engine.quit()
+        try:
+            engine.quit()
+        except Exception:
+            pass
     buffer.extend(examples * max(1, int(config.teacher_repeat)))
     print(f"  da cham {len(examples)}/{k} vi tri (x{config.teacher_repeat}, "
           f"trong do {n_chain} vi tri chuoi PV {config.teacher_pv_moves} nuoc) "
