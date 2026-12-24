@@ -110,18 +110,42 @@ def next_prev_planes(prev_planes: List[np.ndarray], board: chess.Board,
 # ---------------------------------------------------------------------------
 # Policy: move <-> index
 # ---------------------------------------------------------------------------
-def move_to_index(move: chess.Move, board: chess.Board) -> int:
-    """Ánh xạ một nước hợp lệ tới chỉ số [0, 4672)."""
-    from_sq = move.from_square
-    f, r = chess.square_file(from_sq), chess.square_rank(from_sq)
-    tf, tr = chess.square_file(move.to_square), chess.square_rank(move.to_square)
-    df, dr = tf - f, tr - r
-    promo = move.promotion
-    piece = board.piece_type_at(from_sq)
-    color = board.color_at(from_sq)
+# Bảng tra nhanh delta (df, dr) -> chỉ số plane: chỉ phụ thuộc df/dr, KHÔNG
+# phụ thuộc bàn cờ. Xây 1 lần lúc import; thay cho DIRECTIONS.index() /
+# KNIGHT_DELTAS.index() + square_file/rank + piece_type_at mỗi lần gọi
+# (move_to_index là hotpath ~300k lần mỗi ván self-play).
+_DELTA_PLANE = [None] * 225          # index = (df + 7) * 15 + (dr + 7)
+for _df in range(-7, 8):
+    for _dr in range(-7, 8):
+        if _df == 0 and _dr == 0:
+            continue
+        if (abs(_df), abs(_dr)) in ((1, 2), (2, 1)):
+            _p = 56 + KNIGHT_DELTAS.index((_df, _dr))
+        else:
+            _sdf = (_df > 0) - (_df < 0)     # = _sign(), định nghĩa ở dòng 280
+            _sdr = (_dr > 0) - (_dr < 0)
+            _p = (DIRECTIONS.index((_sdf, _sdr)) * 7
+                  + max(abs(_df), abs(_dr)) - 1)
+        _DELTA_PLANE[(_df + 7) * 15 + (_dr + 7)] = _p
+del _df, _dr, _p
 
+
+def move_to_index(move: chess.Move, board: chess.Board) -> int:
+    """Ánh xạ một nước hợp lệ tới chỉ số [0, 4672).
+
+    `board` CHỈ dùng cho phong cấp dưới (hướng tùy bên đi). Nước thường +
+    phong cấp hậu chỉ phụ thuộc (from_square, df, dr) -> tra _DELTA_PLANE
+    trực tiếp: bỏ piece_type_at/color_at + 2 lần .index() tuple mỗi gọi
+    (~3× nhanh hơn bản gốc trên hotpath).
+    """
+    from_sq = move.from_square
+    promo = move.promotion
     if promo is not None and promo != chess.QUEEN:
-        # Phong cấp dưới (rook / bishop / knight)
+        # Phong cấp dưới (rook / bishop / knight) — hiếm, giữ logic gốc
+        f = from_sq & 7
+        tf, tr = move.to_square & 7, move.to_square >> 3
+        df = tf - f
+        color = board.color_at(from_sq)
         if color == chess.WHITE:
             udir = {0: 1, 1: 2, -1: 0}[df]
         else:
@@ -129,12 +153,9 @@ def move_to_index(move: chess.Move, board: chess.Board) -> int:
         pidx = UNDERPROMO_PIECES.index(promo)
         plane = 64 + udir * 3 + pidx
     else:
-        if (abs(df), abs(dr)) in ((1, 2), (2, 1)):
-            plane = 56 + KNIGHT_DELTAS.index((df, dr))
-        else:
-            d_idx = DIRECTIONS.index((_sign(df), _sign(dr)))
-            dist = max(abs(df), abs(dr))
-            plane = d_idx * 7 + (dist - 1)
+        df = (move.to_square & 7) - (from_sq & 7)
+        dr = (move.to_square >> 3) - (from_sq >> 3)
+        plane = _DELTA_PLANE[(df + 7) * 15 + (dr + 7)]
 
     assert 0 <= plane < 73, (move.uci(), plane)
     return from_sq * 73 + plane
@@ -184,13 +205,18 @@ def index_to_move(index: int, board: chess.Board) -> Optional[chess.Move]:
     return move if move in board.legal_moves else None
 
 
-def legal_policy_mask(board: chess.Board) -> Tuple[List[chess.Move], np.ndarray]:
-    """Trả về (danh sách nước hợp lệ, mask 4672 chiều)."""
+def legal_policy_mask(board: chess.Board) -> Tuple[List[chess.Move], np.ndarray, List[int]]:
+    """Trả về (nước hợp lệ, mask 4672, chỉ số từng nước).
+
+    Trả luôn `indices` để caller không phải gọi `move_to_index` lần thứ hai
+    (trước đây mỗi expansion gọi 2 lần -> ~300k gọi thừa mỗi ván).
+    """
     moves = list(board.legal_moves)
     mask = np.zeros(POLICY_SIZE, dtype=np.float32)
-    for move in moves:
-        mask[move_to_index(move, board)] = 1.0
-    return moves, mask
+    indices = [move_to_index(move, board) for move in moves]
+    for i in indices:
+        mask[i] = 1.0
+    return moves, mask, indices
 
 
 def masked_softmax(logits: np.ndarray, mask: np.ndarray) -> np.ndarray:

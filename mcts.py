@@ -91,11 +91,13 @@ class MCTSResult:
 
 def _select_child(node: Node, cpuct: float) -> Node:
     sqrt_n = math.sqrt(node.N)
+    cp = cpuct * sqrt_n
     best, best_score = None, -1e18
     for child in node.children.values():
-        q = -child.Q if child.N > 0 else 0.0
-        u = cpuct * child.prior * sqrt_n / (1.0 + child.N)
-        score = q + u
+        n = child.N
+        # inline Q = W/N: property Q bị gọi ~2M lần mỗi ván (0.8s profiling)
+        q = -child.W / n if n else 0.0
+        score = q + cp * child.prior / (1.0 + n)
         if score > best_score:
             best_score, best = score, child
     return best
@@ -204,16 +206,20 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
             id(n): n.terminal_value for n in pending.values() if n.terminal
         }
         if need:
-            planes = np.stack([
-                board_to_input(n.board, n.prev_planes, history,
-                               use_repetition, extended) for n in need
-            ])
+            # prealloc thay np.stack: stack ~1.2ms/lần (874 lần/ván = 1s)
+            p0 = board_to_input(need[0].board, need[0].prev_planes, history,
+                                use_repetition, extended)
+            planes = np.empty((len(need),) + p0.shape, dtype=np.float32)
+            planes[0] = p0
+            for i in range(1, len(need)):
+                ni = need[i]
+                planes[i] = board_to_input(ni.board, ni.prev_planes, history,
+                                           use_repetition, extended)
             logits_b, vals_b = network.predict_batch(planes)
             for i, n in enumerate(need):
                 values[id(n)] = float(vals_b[i])
                 logits = logits_b[i]
-                moves, mask = legal_policy_mask(n.board)
-                indices = [move_to_index(m, n.board) for m in moves]
+                moves, mask, indices = legal_policy_mask(n.board)
                 move_probs = masked_softmax(logits, mask)[indices].copy()
 
                 # Dirichlet noise chỉ thêm ở root để tăng khám phá
