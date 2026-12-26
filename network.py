@@ -58,12 +58,64 @@ class ChessNet(nn.Module):
             nn.Tanh(),
         )
 
-    def forward(self, x: torch.Tensor):
+        self._fwd = None  # torch.compile(_forward_body) neu enable_compile()
+
+    def enable_compile(self) -> bool:
+        """JIT torch.compile (inductor CPU) cho forward.
+
+        Toc do do duoc (i5-8250U, so voi eager): train step x1.57,
+        inference x1.7 (fusion conv+bn+relu+residual, vo hieu hoa
+        Python dispatch). Can cl.exe + INCLUDE (vcvars64) — neu thieu
+        -> giu eager, khong rot.
+        """
+        if self._fwd is not None:
+            return True
+        snapshot = None
+        try:
+            was_training = self.training
+            c = self.input_conv[0].in_channels
+            # Anh sach truoc probe: forward train-mode bang zeros se lam
+            # lon BN running stats -> snapshot tra lai ngay sau do.
+            snapshot = {k: v.clone() for k, v in self.state_dict().items()}
+            self._fwd = torch.compile(self._forward_body)
+            # Probe 2 do thi: eval (self-play/eval) + train+backward (RL/anchor)
+            self.eval()
+            with torch.inference_mode():
+                self._fwd(torch.zeros(64, c, 8, 8))
+            self.train()
+            p, v = self._fwd(torch.zeros(64, c, 8, 8))
+            (p.sum() + v.sum()).backward()
+            self.zero_grad(set_to_none=True)
+            self.load_state_dict(snapshot)  # tra BN stats bi lam lon boi zeros
+            self.train(was_training)        # tra dung trang thai ban dau
+            return True
+        except Exception as ex:
+            self._fwd = None
+            try:
+                self.zero_grad(set_to_none=True)
+                if snapshot is not None:
+                    self.load_state_dict(snapshot)
+                self.eval()
+            except Exception:
+                pass
+            print(f"  [compile] khong dung duoc -> giu eager: "
+                  f"{ex.__class__.__name__}: {str(ex)[:200]}", flush=True)
+            return False
+
+    def _forward_body(self, x: torch.Tensor):
+        # channels_last: oneDNN xu ly nhanh hon NCHW (+25% eager,
+        # x2 voi inductor). No-op neu input da dung format.
+        x = x.to(memory_format=torch.channels_last)
         x = self.input_conv(x)
         x = self.blocks(x)
         policy = self.policy_head(x)
         value = self.value_head(x).squeeze(-1)
         return policy, value
+
+    def forward(self, x: torch.Tensor):
+        if self._fwd is None:
+            return self._forward_body(x)
+        return self._fwd(x)
 
     @torch.no_grad()
     def predict(self, planes: np.ndarray) -> tuple[np.ndarray, float]:

@@ -296,6 +296,8 @@ def main() -> None:
     # neo supervised
     ap.add_argument("--anchor-size", type=int, default=16384,
                     help="số vị trí data người mỗi iteration (kèm mirror x2)")
+    ap.add_argument("--no-compile", action="store_true",
+                    help="tắt torch.compile (inductor CPU) — mặc định BẬT")
     ap.add_argument("--anchor-epochs", type=int, default=1)
     ap.add_argument("--anchor-lr-scale", type=float, default=0.5,
                     help="lr neo = lr RL * scale (neo nhẹ, không抢 RL)")
@@ -353,6 +355,15 @@ def main() -> None:
         start_iteration = resume_ckpt["iteration"] + 1
         log(f"Tiep tuc tu {config.resume_from} (iteration {start_iteration})",
             config.log_file)
+
+    # ---- JIT torch.compile (inductor CPU): fusion conv+bn+relu+residual ---
+    if not args.no_compile:
+        t_c = time.time()
+        ok = model.enable_compile()
+        log(f"torch.compile: {'BAT' if ok else 'that bai -> eager'} "
+            f"(probe {time.time() - t_c:.0f}s)", config.log_file)
+    else:
+        log("torch.compile: TAT (--no-compile)", config.log_file)
 
     # ---- data người + pool quân lực --------------------------------------
     print(f"\n== Data nguoi == ({len(args.data)} file)")

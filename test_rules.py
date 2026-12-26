@@ -94,7 +94,9 @@ assert ep in b.legal_moves
 idx = move_to_index(ep, b)
 assert index_to_move(idx, b) == ep
 import dataclasses
-cfg_deep = dataclasses.replace(cfg, num_simulations=60)
+# 60 sims + net random -> en passant thuong KHONG duoc tham (that bai ~50%
+# lan chay). 300 sims -> dam bao tham, van nhanh voi net 16-channel.
+cfg_deep = dataclasses.replace(cfg, num_simulations=300)
 res = run_mcts(b, [], net, cfg_deep, temperature=0.2, add_noise=True)
 assert ep in res.moves and res.policy_target[idx] > 0
 print("3b) en passant e5d6: ma hoa round-trip ok, MCTS co the chon")

@@ -42,8 +42,10 @@ def _stack_planes(samples, device) -> torch.Tensor:
     theo chỉ số gần như miễn phí trên CPU, bỏ được ~10-20ms Python/bước.
     """
     p0 = np.asarray(samples[0][0], dtype=np.float32)
+    # channels_last: oneDNN conv2d nhanh hon NCHW (~+25%) — dat format tu
+    # luc tao tensor thay vi moi batch phai .to() lai.
     out = torch.empty((len(samples),) + p0.shape, dtype=torch.float32,
-                      device=device)
+                      device=device, memory_format=torch.channels_last)
     for i, e in enumerate(samples):
         out[i] = torch.from_numpy(np.asarray(e[0], dtype=np.float32))
     return out
