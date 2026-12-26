@@ -68,7 +68,8 @@ from config import Config
 from network import ChessNet
 from self_play import play_game
 from teacher import run_teacher_phase
-from trainer import ReplayBuffer, current_lr, load_checkpoint, train_epochs
+from trainer import (ReplayBuffer, current_lr, load_checkpoint, train_epochs,
+                     _stack_planes)
 from train import log, prune_snapshots, safe_save
 from train_dataset import evaluate, fmt, generate_material, load_jsonl
 
@@ -195,38 +196,68 @@ def fit(model, opt, config, samples, epochs, lr, batch_size,
         g["lr"] = lr
     # Làm mềm nhãn value như train_dataset/train_epochs (±1 -> ±0.9)
     scale = float(getattr(config, "value_label_scale", 1.0))
-    idx = list(range(len(samples)))
+    device = next(model.parameters()).device
+
+    # ---- tiền xử lý MỘT LẦN cho toàn bộ epochs (thay vì mỗi batch) -------
+    planes_all = _stack_planes(samples, device)          # (N,C,8,8) f32
+    target_v_all = torch.tensor([float(e[2]) * scale for e in samples],
+                                dtype=torch.float32, device=device)
+    if value_only:
+        # CACHE feature trunk: model.eval() -> BN đóng stats, trunk thuần
+        # deterministic -> forward MỘT LẦN, train value_head trên feature
+        # trong mọi epoch. Refresh 32k vị trí x 30 epoch: ~900s -> ~50s.
+        chunks = []
+        with torch.no_grad():
+            for s in range(0, len(samples), 512):
+                chunks.append(model.blocks(model.input_conv(
+                    planes_all[s:s + 512])))
+        feats_all = torch.cat(chunks)
+        del planes_all, chunks
+    else:
+        # nhãn policy: sparse int HOẶC one-hot dense -> chỉ số nước
+        # (dense: argmax — đúng như bản cũ dựng one-hot tại argmax)
+        tgt = torch.empty(len(samples), dtype=torch.long, device=device)
+        for i, e in enumerate(samples):
+            raw = e[1]
+            if np.ndim(raw) == 0:
+                pidx = int(raw)
+            else:
+                pidx = int(np.argmax(raw)) if np.any(raw) else -1
+            tgt[i] = pidx
+        tgt_mask = (tgt >= 0).float()
+
     stats = {"policy_loss": 0.0, "value_loss": 0.0, "steps": 0}
+    # idx tạo MỘT LẦN ngoài vòng epoch — trùng y bản cũ (shuffle in-place
+    # trên list đã hoán vị -> chuỗi hoán vị giống hệt khi seed giống nhau)
+    idx = list(range(len(samples)))
     for ep in range(epochs):
         random.shuffle(idx)
+        idx_t = torch.tensor(idx, dtype=torch.long, device=device)
         ep_p = ep_v = 0.0
         steps = 0
         for s in range(0, len(idx), batch_size):
-            batch = [samples[i] for i in idx[s:s + batch_size]]
-            if len(batch) < 2:
+            sel = idx_t[s:s + batch_size]
+            if sel.numel() < 2:
                 continue
-            planes = torch.from_numpy(np.stack([e[0] for e in batch])).float()
-            # policy: np.int32 chỉ số (sparse) HOẶC one-hot (dense từ
-            # generate_material) ->统一 về chỉ số; dense all-zero = -1
-            target_p = torch.zeros(len(batch), 4672)
-            for i, e in enumerate(batch):
-                raw = e[1]
-                if np.ndim(raw) == 0:
-                    pidx = int(raw)
-                else:
-                    pidx = int(np.argmax(raw)) if np.any(raw) else -1
-                if pidx >= 0:
-                    target_p[i, pidx] = 1.0
-            target_v = torch.tensor([e[2] * scale for e in batch],
-                                    dtype=torch.float32)
-            logits, value = model(planes)
-            lp = -(target_p * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
-            lv = ((value.view(-1) - target_v) ** 2).mean()
+            if value_only:
+                # trunk + policy đóng băng -> chỉ value_head, policy = 0
+                value = model.value_head(feats_all[sel]).squeeze(-1)
+                lp_t = torch.zeros((), device=device)
+                lv_t = ((value - target_v_all[sel]) ** 2).mean()
+            else:
+                logits, value = model(planes_all[sel])
+                # cross_entropy * mask / B == one-hot CE cũ: dòng skip
+                # (mask=0) đóng góp 0 nhưng vẫn nằm trong mẫu số B — giữ
+                # đúng chuẩn hóa (và gradient) của bản cũ.
+                ce = F.cross_entropy(logits, tgt[sel].clamp(min=0),
+                                     reduction="none")
+                lp_t = (ce * tgt_mask[sel]).sum() / sel.numel()
+                lv_t = ((value.view(-1) - target_v_all[sel]) ** 2).mean()
             opt.zero_grad()
-            (lp + lv).backward()
+            (lp_t + lv_t).backward()
             opt.step()
-            ep_p += lp.item()
-            ep_v += lv.item()
+            ep_p += lp_t.item() if lp_t.requires_grad else float(lp_t)
+            ep_v += lv_t.item() if lv_t.requires_grad else float(lv_t)
             steps += 1
         if tag:
             print(f"  [{tag}] epoch {ep + 1}/{epochs}: "

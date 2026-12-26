@@ -11,6 +11,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from chess_game import POLICY_SIZE
+
 
 Example = Tuple[np.ndarray, np.ndarray, float]  # (planes, policy_target, value)
 
@@ -33,6 +35,42 @@ def current_lr(config, iteration: int) -> float:
     return config.lr * (config.lr_decay_rate ** (iteration // config.lr_decay_steps))
 
 
+def _stack_planes(samples, device) -> torch.Tensor:
+    """Gộp N mảng planes (C,8,8) -> tensor (N,C,8,8) float32 trên device.
+
+    Tạo MỘT LẦN cho cả epoch(s) thay vì np.stack từng batch: cắt tensor
+    theo chỉ số gần như miễn phí trên CPU, bỏ được ~10-20ms Python/bước.
+    """
+    p0 = np.asarray(samples[0][0], dtype=np.float32)
+    out = torch.empty((len(samples),) + p0.shape, dtype=torch.float32,
+                      device=device)
+    for i, e in enumerate(samples):
+        out[i] = torch.from_numpy(np.asarray(e[0], dtype=np.float32))
+    return out
+
+
+def _dense_policies(samples, device) -> torch.Tensor:
+    """Gộp nhãn policy (one-hot) -> (N, 4672) float32 trên device."""
+    out = torch.zeros((len(samples), POLICY_SIZE), dtype=torch.float32,
+                      device=device)
+    for i, e in enumerate(samples):
+        pol = e[1]
+        if np.ndim(pol) == 0:
+            idx = int(pol)
+            if idx >= 0:
+                out[i, idx] = 1.0
+        elif np.any(pol):
+            out[i] = torch.from_numpy(
+                np.asarray(pol, dtype=np.float32).reshape(-1))
+    return out
+
+
+def _dense_values(samples, scale: float, device) -> torch.Tensor:
+    """Gộp nhãn value đã làm mềm -> (N,) float32 trên device."""
+    return torch.tensor([float(e[2]) * scale for e in samples],
+                        dtype=torch.float32, device=device)
+
+
 def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int):
     """Train `epochs_per_iteration` epoch trên buffer. Trả về dict loss hoặc None."""
     if len(buffer) == 0:
@@ -47,22 +85,28 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
     total_policy = total_value = total = 0.0
     steps = 0
 
+    # Làm mềm nhãn value (±1 -> ±value_label_scale) ngay lúc tính loss:
+    # áp đồng nhất cho buffer cũ lẫn mới, chặn tanh bão hoà -> giảm
+    # độ tự tin giả ("lúc nào cũng chấm mình thắng"). Hoà (0) giữ nguyên.
+    scale = float(getattr(config, "value_label_scale", 1.0))
+    data = list(buffer.data)
+    planes_all = _stack_planes(data, device)
+    target_p_all = _dense_policies(data, device)
+    target_v_all = _dense_values(data, scale, device)
+
     for _ in range(config.epochs_per_iteration):
-        indices = list(range(len(buffer)))
+        indices = list(range(len(data)))
         random.shuffle(indices)
-        for start in range(0, len(indices), config.batch_size):
-            batch = [buffer.data[i] for i in indices[start:start + config.batch_size]]
-            if len(batch) < 2:
+        idx_t = torch.tensor(indices, dtype=torch.long, device=device)
+        n = len(indices)
+        for start in range(0, n, config.batch_size):
+            sel = idx_t[start:start + config.batch_size]
+            if sel.numel() < 2:
                 continue
 
-            planes = torch.from_numpy(np.stack([e[0] for e in batch])).to(device)
-            target_p = torch.from_numpy(np.stack([e[1] for e in batch])).to(device)
-            # Làm mềm nhãn value (±1 -> ±value_label_scale) ngay lúc tính loss:
-            # áp đồng nhất cho buffer cũ lẫn mới, chặn tanh bão hoà -> giảm
-            # độ tự tin giả ("lúc nào cũng chấm mình thắng"). Hoà (0) giữ nguyên.
-            scale = float(getattr(config, "value_label_scale", 1.0))
-            target_v = torch.tensor([e[2] * scale for e in batch],
-                                    dtype=torch.float32, device=device)
+            planes = planes_all[sel]
+            target_p = target_p_all[sel]
+            target_v = target_v_all[sel]
 
             logits, value = model(planes)
             loss_policy = -(target_p * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
