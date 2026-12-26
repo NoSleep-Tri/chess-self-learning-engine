@@ -366,6 +366,16 @@ def main() -> None:
     if not samples:
         raise SystemExit("khong co data nao!")
     eval_slice = samples[:max(1, min(args.eval_size, len(samples)))]
+    # XOA HOA POOL (fix dao top-1): data nap theo thu tu 3 file nen anchor
+    # quay vong tuan theo "18 it = 1 vi tri" (301207/16384 ~ 18.4). Eval lay
+    # 8000 vi tri DAU pool -> chi duoc neo truc tiep khi anchor quay ve dau
+    # (spike 44.2 o 586, 42.8 o 604 = 18 it sau) va bi bo qua totally o giua
+    # (day 37-39%). Xao pool 1 lan voi seed cu -> moi slice anchor deu dai
+    # dien toan pool (~435 vi tri eval moi it, luon on dinh) -> san phang.
+    _order = list(range(len(samples)))
+    random.Random(20261226).shuffle(_order)
+    samples = [samples[i] for i in _order]
+    fens = [fens[i] for i in _order]
     anchor_ptr = 0
 
     print(f"\n== Pool quan luc ({args.material_pool}) ==")
@@ -379,7 +389,7 @@ def main() -> None:
     teacher_on = (getattr(config, "teacher_every", 0) > 0
                   and bool(getattr(config, "teacher_stockfish", "")))
     log(f"\nCYCLE: sims={config.num_simulations} games={config.games_per_iteration} "
-        f"anchor={args.anchor_size}x{args.anchor_epochs}(mirror, lr x{args.anchor_lr_scale}) "
+        f"anchor={args.anchor_size}x{args.anchor_epochs}(mirror, lr x{args.anchor_lr_scale}, pool xao) "
         f"dose={args.material_dose} refresh_moi={args.material_every} it "
         f"teacher_depth={config.teacher_depth} pv={config.teacher_pv_moves}",
         config.log_file)
