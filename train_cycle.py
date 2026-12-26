@@ -136,8 +136,12 @@ PROBES = [
     ("can bang",       "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 0),
     ("Trang thieu hou", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1", -1),
     ("Den thieu hou",  "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 1),
-    ("Trang thieu xe", "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", -1),
-    ("Den thieu xe",   "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/1NBQKBNR w KQkq - 0 1", 1),
+    # XE: rank1 = quân Trang, rank8 = quân Đen. Bản cũ ĐẢO 2 FEN này nên
+    # model "sai" 47 lần oan — thực ra nó đúng (+0.65 Đen thiếu xe,
+    # -0.73 Trang thiếu xe). Castling sửa theo quân còn lại: FEN cũ có
+    # status=INVALID_CASTLING(256) vì giữ KQkq khi xe đã bị gỡ.
+    ("Trang thieu xe", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/1NBQKBNR w Kkq - 0 1", -1),
+    ("Den thieu xe",   "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQk - 0 1", 1),
     ("Trang thieu tot", "rnbqkbnr/pppppppp/8/8/8/8/1PPPPPPP/RNBQKBNR w KQkq - 0 1", -1),
     ("Den thieu tot",  "rnbqkbnr/1ppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 1),
     ("Trang thieu ma", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/R1BQKBNR w KQkq - 0 1", -1),
