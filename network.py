@@ -135,8 +135,20 @@ class ChessNet(nn.Module):
         # "Nghi lặp": blocks (trong so CHUNG) ap think lan. think=1 -> y het
         # ban cu (bit-identical, brain.html parity giu nguyen); think=2 -> moi
         # lan lap la mot buoc refine, hoc chung weights (Universal-Transformer).
-        for _ in range(max(1, int(think))):
-            h = self.blocks(h)
+        k = max(1, int(think))
+        h = self.blocks(h)          # pass 1: BN binh thuong (batch stats)
+        if k > 1:
+            # Pass 2+: BN EVAL — dung running stats, KHONG cap nhat.
+            # Neu khong: running stats bi hon hop phan phoi pass-1/pass-2 ->
+            # inference think=1 sai lech (think_prob=0.1 da gay rot top-1
+            # 41.2 -> 36.8). BN-eval = dung chinh trang thai inference.
+            was = self.blocks.training
+            self.blocks.eval()
+            try:
+                for _ in range(k - 1):
+                    h = self.blocks(h)
+            finally:
+                self.blocks.train(was)
         policy = self.policy_head(h)
         value = self.value_head(h).squeeze(-1)
         if with_reply:
