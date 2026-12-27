@@ -138,6 +138,16 @@ def play_game(network, config, collect_positions: bool = False):
     seen_moves = defaultdict(int)
     ended_by_repetition = ended_by_cap = ended_by_fifty = False
     prev_root = None   # node root của lượt trước -> tái sử dụng cây MCTS
+    # Lịch sử key tích luỹ cho MCTS (tránh copy/pop toàn bộ move_stack mỗi
+    # nước): tập key các vị trí TRƯỚC root hiện tại.
+    history_keys = None
+    if getattr(config, "mcts_avoid_repetition", True):
+        history_keys = set()
+        if board.move_stack:
+            _b = board.copy(stack=True)
+            while _b.move_stack:
+                _b.pop()
+                history_keys.add(_b._transposition_key())
 
     while True:
         if move_number >= config.max_plies:
@@ -158,7 +168,7 @@ def play_game(network, config, collect_positions: bool = False):
         result = run_mcts(
             board, prev_planes, network, config,
             temperature=temperature, add_noise=True,
-            reuse_root=prev_root,
+            reuse_root=prev_root, history_keys=history_keys,
         )
 
         use_repetition = getattr(config, "use_repetition_plane", False)
@@ -183,7 +193,10 @@ def play_game(network, config, collect_positions: bool = False):
         prev_planes = next_prev_planes(prev_planes, board, config.history,
                                        use_repetition, extended)
         mover = board.turn
+        pos_key = board._transposition_key() if history_keys is not None else None
         board.push(move)
+        if history_keys is not None:
+            history_keys.add(pos_key)
         seen[board._transposition_key()] += 1
         seen_placement[board.board_fen()] += 1
         last_by_color[mover] = move

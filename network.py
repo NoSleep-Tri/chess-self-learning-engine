@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -23,6 +25,83 @@ class ResidualBlock(nn.Module):
         out = F.relu(self.bn1(self.conv1(x)))
         out = self.bn2(self.conv2(out))
         return F.relu(out + residual)
+
+
+def _fold_conv_bn(W, gamma, beta, mean, var, eps, bias=None):
+    """Gộp BatchNorm (eval) vào Conv: W' = W * s, b' = beta + (b - mean) * s."""
+    s = gamma / torch.sqrt(var + eps)
+    W2 = W * s.reshape(-1, 1, 1, 1)
+    b2 = beta - mean * s
+    if bias is not None:
+        b2 = b2 + bias
+    return W2.contiguous(), b2.contiguous()
+
+
+class FoldedNet(nn.Module):
+    """Bản inference đã gộp BN vào Conv (chỉ math tương đương khi eval).
+
+    Dùng cho predict_batch (MCTS/self-play): bỏ ~5 BatchNorm + Python module
+    dispatch mỗi lượt forward; TorchScript trace (+ freeze) giảm overhead
+    Python/aten ~25-35% so với eager + channels_last.
+    """
+
+    def __init__(self, model: "ChessNet"):
+        super().__init__()
+        sd = model.state_dict()
+
+        def reg(name, t):
+            self.register_buffer(name, t)
+
+        # input conv
+        W, b = _fold_conv_bn(
+            sd["input_conv.0.weight"], sd["input_conv.1.weight"],
+            sd["input_conv.1.bias"], sd["input_conv.1.running_mean"],
+            sd["input_conv.1.running_var"], float(model.input_conv[1].eps))
+        reg("in_w", W); reg("in_b", b)
+        n_blocks = len(model.blocks)
+        self.n_blocks = n_blocks
+        for i in range(n_blocks):
+            blk = model.blocks[i]
+            p = f"blocks.{i}."
+            for j, (convs, bns) in enumerate(((blk.conv1, blk.bn1),
+                                              (blk.conv2, blk.bn2)), 1):
+                W, b = _fold_conv_bn(
+                    sd[p + f"conv{j}.weight"], sd[p + f"bn{j}.weight"],
+                    sd[p + f"bn{j}.bias"], sd[p + f"bn{j}.running_mean"],
+                    sd[p + f"bn{j}.running_var"], float(bns.eps))
+                reg(f"b{i}_c{j}_w", W); reg(f"b{i}_c{j}_b", b)
+        W, b = _fold_conv_bn(
+            sd["policy_head.0.weight"], sd["policy_head.1.weight"],
+            sd["policy_head.1.bias"], sd["policy_head.1.running_mean"],
+            sd["policy_head.1.running_var"], float(model.policy_head[1].eps))
+        reg("pol_c_w", W); reg("pol_c_b", b)
+        reg("pol_w", sd["policy_head.4.weight"].contiguous())
+        reg("pol_b", sd["policy_head.4.bias"].contiguous())
+        W, b = _fold_conv_bn(
+            sd["value_head.0.weight"], sd["value_head.1.weight"],
+            sd["value_head.1.bias"], sd["value_head.1.running_mean"],
+            sd["value_head.1.running_var"], float(model.value_head[1].eps))
+        reg("val_c_w", W); reg("val_c_b", b)
+        reg("val_w1", sd["value_head.4.weight"].contiguous())
+        reg("val_b1", sd["value_head.4.bias"].contiguous())
+        reg("val_w2", sd["value_head.6.weight"].contiguous())
+        reg("val_b2", sd["value_head.6.bias"].contiguous())
+
+    def forward(self, x: torch.Tensor):
+        x = x.to(memory_format=torch.channels_last)
+        h = F.relu(F.conv2d(x, self.in_w, self.in_b, padding=1))
+        for i in range(self.n_blocks):
+            W1 = getattr(self, f"b{i}_c1_w"); b1 = getattr(self, f"b{i}_c1_b")
+            W2 = getattr(self, f"b{i}_c2_w"); b2 = getattr(self, f"b{i}_c2_b")
+            y = F.relu(F.conv2d(h, W1, b1, padding=1))
+            y = F.conv2d(y, W2, b2, padding=1)
+            h = F.relu(y + h)
+        p = F.relu(F.conv2d(h, self.pol_c_w, self.pol_c_b))
+        p = F.linear(p.flatten(1), self.pol_w, self.pol_b)
+        v = F.relu(F.conv2d(h, self.val_c_w, self.val_c_b))
+        v = F.relu(F.linear(v.flatten(1), self.val_w1, self.val_b1))
+        v = torch.tanh(F.linear(v, self.val_w2, self.val_b2)).squeeze(-1)
+        return p, v
 
 
 class ChessNet(nn.Module):
@@ -72,8 +151,14 @@ class ChessNet(nn.Module):
         # (mac dinh True — lan dau noi reply vao trunk day top-1 42->31%)
         self._reply_detach = bool(getattr(config, "reply_detach", True))
         self._fwd = None  # torch.compile(_forward_body) neu enable_compile()
+        self._fast_body = None        # FoldedNet (lazy, eval-only)
+        self._fast_failed = False
+        self._fast_enabled = bool(getattr(config, "fast_inference", True))
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
+        # Tự động xóa cache fast để lần predict_batch sau dựng lại từ weights mới.
+        self._fast_body = None
+        self._fast_failed = False
         # Tuong thich noi bo: checkpoint cu (truoc reply_head) van load duoc —
         # cac tensor thieu la dau moi -> giu nguyen khoi tao ban dau.
         if strict:
@@ -83,6 +168,38 @@ class ChessNet(nn.Module):
                       f"({len(missing)} tensor)", flush=True)
                 strict = False
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def train(self, mode: bool = True):
+        # Khi vào train mode, weights sẽ đổi -> bỏ bản folded/JIT cũ.
+        if mode:
+            self._fast_body = None
+        return super().train(mode)
+
+    def _ensure_fast(self) -> bool:
+        """Dựng FoldedNet + TorchScript trace (math tương đương eval)."""
+        if not self._fast_enabled or self._fast_failed:
+            return False
+        if self._fast_body is not None:
+            return True
+        try:
+            body = FoldedNet(self).eval()
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    in_c = self.input_conv[0].in_channels
+                    traced = torch.jit.trace(body, torch.zeros(2, in_c, 8, 8))
+                    traced = torch.jit.freeze(traced)
+                traced.eval()
+                body = traced
+            except Exception:
+                pass  # giữ FoldedNet eager nếu JIT không hỗ trợ
+            self._fast_body = body
+            return True
+        except Exception as ex:
+            self._fast_failed = True
+            print(f"  [fast] khong dung duoc -> eager: "
+                  f"{ex.__class__.__name__}: {str(ex)[:160]}", flush=True)
+            return False
 
     def enable_compile(self) -> bool:
         """JIT torch.compile (inductor CPU) cho forward.
@@ -174,6 +291,11 @@ class ChessNet(nn.Module):
         """Inference 1 vị trí. Trả về (logits 4672, value)."""
         if self.training:            # chỉ gọi eval() 1 lần, không mỗi predict
             self.eval()
+        if self._ensure_fast():
+            with torch.inference_mode():
+                t = torch.from_numpy(np.ascontiguousarray(planes)).float().unsqueeze(0)
+                policy, value = self._fast_body(t)
+            return policy.cpu().numpy()[0], float(value.item())
         with torch.inference_mode():
             t = torch.from_numpy(planes).unsqueeze(0).to(
                 next(self.parameters()).device)
@@ -190,6 +312,11 @@ class ChessNet(nn.Module):
         """
         if self.training:
             self.eval()
+        if self._ensure_fast():
+            with torch.inference_mode():
+                t = torch.from_numpy(np.ascontiguousarray(planes)).float()
+                logits, value = self._fast_body(t)
+            return logits.cpu().numpy(), value.cpu().numpy()
         with torch.inference_mode():
             t = torch.from_numpy(planes).float().to(
                 next(self.parameters()).device)

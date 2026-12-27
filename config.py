@@ -22,6 +22,9 @@ class Config:
     use_repetition_plane: bool = False  # kênh "lặp nước" (tốn CPU, mặc định tắt)
     extended_state: bool = False        # True = thêm 4 kênh nhập thành + 1 kênh en passant
                                         # (input 19 kênh thay vì 14; cần huấn luyện lại từ đầu)
+    fast_inference: bool = True         # BN-fold + TorchScript trace cho predict_batch
+                                        # (MCTS/self-play nhanh ~25-35%; toán tương đương,
+                                        #  nếu trace lỗi tự fallback eager)
 
     # ---- MCTS ------------------------------------------------------------
     num_simulations: int = 10       # số lượt simulate cho mỗi nước trong self-play
@@ -40,11 +43,13 @@ class Config:
                                         # 6/9 mate vs 7/9 khi tat -> khong giup, tat
     dirichlet_alpha: float = 0.3    # noise ở root (khuyến khích khám phá)
     dirichlet_epsilon: float = 0.25
-    mcts_batch: int = 16            # số node đánh giá chung 1 lượt forward NN
-                                    # (batched inference: 16 vị trí/lần predict
-                                    #  thay vì 1 -> benchmark 16 = nhanh nhất
-                                    #  trên CPU 8 luồng; 32 bão hòa, 8 chậm hơn
-                                    #  1.25×; 1 = hành vi cũ từng cái một)
+    mcts_batch: int = 32            # số node đánh giá chung 1 lượt forward NN
+                                    # (benchmark sạch 128 sims trên i5-8250U:
+                                    #  batch 16 = 169 ms, 32 = 145 ms, 48 = 141 ms;
+                                    #  64 sims batch32 = 74 ms; 32 sims = 40 ms.
+                                    #  Virtual loss lan truyền cả đường đi + dừng
+                                    #  batch khi hết frontier -> batch lớn không
+                                    #  còn kẹt vòng chọn lại như trước)
 
     # ---- Self-play & huấn luyện -----------------------------------------
     games_per_iteration: int = 2    # số ván tự chơi mỗi vòng lặp

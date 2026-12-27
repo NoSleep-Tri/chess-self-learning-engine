@@ -56,35 +56,50 @@ def encode_board(board: chess.Board, use_repetition: bool = False,
 
     `extended=True` thêm 4 kênh quyền nhập thành và 1 kênh ô en passant.
     Nếu không, với history=1 mạng không thể biết các thông tin luật này.
-    """
-    planes = np.zeros((planes_count(extended), 8, 8), dtype=np.float32)
-    own, opp = board.turn, not board.turn
 
-    for idx, pt in enumerate(PIECE_TYPES):
-        for sq in board.pieces(pt, own):
-            planes[idx, chess.square_rank(sq), chess.square_file(sq)] = 1.0
-        for sq in board.pieces(pt, opp):
-            planes[6 + idx, chess.square_rank(sq), chess.square_file(sq)] = 1.0
+    Tối ưu tốc độ (hot path MCTS ~128 lần/nước): duyệt `piece_map()` MỘT
+    lần thay vì 12 lần `board.pieces()` + 2 lần square_rank/file mỗi quân.
+    Ô cờ python-chess = rank*8+file nên ghi thẳng vào view phẳng (K, 64).
+    """
+    k = planes_count(extended)
+    planes = np.zeros((k, 8, 8), dtype=np.float32)
+    flat = planes.reshape(k, 64)
+    turn = board.turn
+    occ = board.occupied_co
+    pieces = (0, board.pawns, board.knights, board.bishops,
+              board.rooks, board.queens, board.kings)
+    # Duyệt bitboard từng loại quân (32 quân tổng): nhanh hơn nhiều so với
+    # piece_map() quét 64 ô + tạo object Piece, và hơn board.pieces() ×12.
+    for pt in range(1, 7):
+        plane_own = pt - 1
+        bb = pieces[pt] & occ[turn]
+        while bb:
+            lsb = bb & -bb
+            flat[plane_own, lsb.bit_length() - 1] = 1.0
+            bb -= lsb
+        bb = pieces[pt] & occ[not turn]
+        plane_opp = plane_own + 6
+        while bb:
+            lsb = bb & -bb
+            flat[plane_opp, lsb.bit_length() - 1] = 1.0
+            bb -= lsb
 
     # Kênh 12: repetition nếu bật; nếu không thì chứa side-to-move.
-    # (Quân mình/đối phương đã theo góc nhìn người đi, nhưng policy output
-    #  dùng toạ độ tuyệt đối => mạng BẮT BUỘC phải biết bên nào đang đi.)
     if use_repetition:
-        planes[12] = 1.0 if board.is_repetition(2) else 0.0
+        flat[12].fill(1.0 if board.is_repetition(2) else 0.0)
     else:
-        planes[12] = 1.0 if board.turn == chess.WHITE else 0.0
+        flat[12].fill(1.0 if turn == chess.WHITE else 0.0)
     # Kênh 13: quãng thời gian depuis nước bắt/quân (chu hoá)
-    planes[13] = min(board.halfmove_clock / 100.0, 1.0)
+    flat[13].fill(min(board.halfmove_clock / 100.0, 1.0))
 
     if extended:
-        planes[14] = float(board.has_kingside_castling_rights(chess.WHITE))
-        planes[15] = float(board.has_queenside_castling_rights(chess.WHITE))
-        planes[16] = float(board.has_kingside_castling_rights(chess.BLACK))
-        planes[17] = float(board.has_queenside_castling_rights(chess.BLACK))
+        flat[14].fill(float(board.has_kingside_castling_rights(chess.WHITE)))
+        flat[15].fill(float(board.has_queenside_castling_rights(chess.WHITE)))
+        flat[16].fill(float(board.has_kingside_castling_rights(chess.BLACK)))
+        flat[17].fill(float(board.has_queenside_castling_rights(chess.BLACK)))
         if board.ep_square is not None:
-            planes[18, chess.square_rank(board.ep_square),
-                   chess.square_file(board.ep_square)] = 1.0
-        planes[19] = 1.0 if board.turn == chess.WHITE else 0.0
+            flat[18, board.ep_square] = 1.0
+        flat[19].fill(1.0 if turn == chess.WHITE else 0.0)
     return planes
 
 
@@ -92,6 +107,9 @@ def board_to_input(board: chess.Board, prev_planes: List[np.ndarray],
                    history: int, use_repetition: bool = False,
                    extended: bool = False) -> np.ndarray:
     """Gồm `history` vị trí gần nhất -> (history*K, 8, 8)."""
+    if history <= 1:
+        # Fast path (mặc định history=1): không concat/copy gì thêm.
+        return encode_board(board, use_repetition, extended)
     current = encode_board(board, use_repetition, extended)
     seq = prev_planes + [current]
     seq = seq[-history:]
@@ -205,18 +223,41 @@ def index_to_move(index: int, board: chess.Board) -> Optional[chess.Move]:
     return move if move in board.legal_moves else None
 
 
+def legal_moves_indices(board: chess.Board) -> Tuple[List[chess.Move], List[int]]:
+    """(nước hợp lệ, chỉ số policy) — KHÔNG cấp phát mask 4672.
+
+    Hot path MCTS: trước đây legal_policy_mask zeros(4672) + masked_softmax
+    chạy exp trên cả 4672 mỗi node (~128 node/nước) dù chỉ ~30 nước hợp lệ.
+    """
+    moves = list(board.legal_moves)
+    indices = [move_to_index(move, board) for move in moves]
+    return moves, indices
+
+
 def legal_policy_mask(board: chess.Board) -> Tuple[List[chess.Move], np.ndarray, List[int]]:
     """Trả về (nước hợp lệ, mask 4672, chỉ số từng nước).
 
-    Trả luôn `indices` để caller không phải gọi `move_to_index` lần thứ hai
-    (trước đây mỗi expansion gọi 2 lần -> ~300k gọi thừa mỗi ván).
+    Giữ API cũ cho test/call-site; MCTS dùng legal_moves_indices +
+    softmax_indices để tránh mảng 4672.
     """
-    moves = list(board.legal_moves)
+    moves, indices = legal_moves_indices(board)
     mask = np.zeros(POLICY_SIZE, dtype=np.float32)
-    indices = [move_to_index(move, board) for move in moves]
     for i in indices:
         mask[i] = 1.0
     return moves, mask, indices
+
+
+def softmax_indices(logits: np.ndarray, indices: List[int]) -> np.ndarray:
+    """Softmax CHỈ trên các chỉ số nước hợp lệ (thay masked_softmax 4672)."""
+    if not indices:
+        return np.zeros(0, dtype=np.float32)
+    l = logits[indices]
+    m = l.max()
+    exps = np.exp(l - m)
+    total = exps.sum()
+    if total <= 0:
+        return np.full(len(indices), 1.0 / len(indices), dtype=np.float32)
+    return exps / total
 
 
 def masked_softmax(logits: np.ndarray, mask: np.ndarray) -> np.ndarray:

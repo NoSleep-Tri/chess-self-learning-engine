@@ -27,6 +27,7 @@ from chess_game import (
     masked_softmax,
     move_to_index,
     next_prev_planes,
+    softmax_indices,
 )
 
 
@@ -82,7 +83,8 @@ def _endgame_shaping(board: chess.Board) -> float:
 class Node:
     __slots__ = ("_board", "prev_planes", "parent", "prior", "move",
                  "children", "W", "N", "_terminal", "terminal_value",
-                 "no_progress", "_key", "history_keys", "check_rep")
+                 "no_progress", "_key", "history_keys", "check_rep",
+                 "_legal", "_indices")
 
     def __init__(self, board: Optional[chess.Board],
                  prev_planes: List[np.ndarray],
@@ -110,6 +112,11 @@ class Node:
         self._key = None
         self.history_keys = None       # chỉ root dùng (frozenset key trước root)
         self.check_rep = check_rep
+        # Cache nước hợp lệ (list[Move]) + chỉ số policy, tính MỘT lần/node:
+        # trước đây cheap_terminal_value (is_stalemate -> sinh nước) và
+        # legal_policy_mask sinh nước lần 2 -> gấp đôi chi phí python-chess.
+        self._legal = None
+        self._indices = None
 
     @property
     def board(self) -> chess.Board:
@@ -165,6 +172,43 @@ class MCTSResult:
     root: Optional[Node] = None    # node root -> caller có thể tái sử dụng
 
 
+def _prepare_node(node: Node, no_progress: int, check_rep: bool) -> None:
+    """Tính terminal + danh sách nước hợp lệ MỘT lần cho node lá.
+
+    Gộp cheap_terminal_value (is_checkmate/is_stalemate/is_insufficient...) và
+    legal_policy_mask (list(board.legal_moves)): trước đây mỗi node lá gọi
+    sinh nước 2 lần (is_stalemate dùng any(generate_legal_moves()) rồi
+    legal_policy_mask sinh lại toàn bộ). Ở đây sinh đúng 1 lần, cache vào
+    node._legal để expansion dùng lại, chỉ tính chỉ số policy khi cần NN.
+    """
+    if node._legal is not None:
+        return
+    board = node.board
+    moves = list(board.legal_moves)
+    node._legal = moves
+    node._indices = None
+    if not moves:
+        val = -1.0 if board.is_check() else 0.0
+    elif board.halfmove_clock >= no_progress or board.is_insufficient_material():
+        val = 0.0
+    else:
+        val = None
+        if check_rep:
+            key = node.key
+            anc = node.parent
+            while anc is not None:
+                if anc.key == key:
+                    val = 0.0      # lặp vị trí tổ tiên trong cây -> hoà
+                    break
+                if anc.parent is None and anc.history_keys:
+                    if key in anc.history_keys:
+                        val = 0.0  # lặp vị trí đã có trước root -> hoà
+                        break
+                anc = anc.parent
+    node._terminal = val is not None
+    node.terminal_value = val
+
+
 def _select_child(node: Node, cpuct: float) -> Node:
     sqrt_n = math.sqrt(node.N)
     cp = cpuct * sqrt_n
@@ -213,7 +257,8 @@ def _blend_root_noise(root: Node, config) -> None:
 def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
              network, config, temperature: float = 1.0,
              add_noise: bool = False,
-             reuse_root: Optional[Node] = None) -> MCTSResult:
+             reuse_root: Optional[Node] = None,
+             history_keys=None) -> MCTSResult:
     """Tìm kiếm MCTS.
 
     `reuse_root`: node root của LƯỢT TRƯỚC (đã đi đúng nước được chọn).
@@ -233,9 +278,9 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
     shaping = bool(getattr(config, "mcts_endgame_shaping", True))
 
     # Key các vị trí TRƯỚC root (lịch sử ván thật) -> phát hiện nước quay lại
-    # vị trí cũ trong cây. Chỉ làm 1 lần/lượt MCTS (O(số ply), rẻ).
-    history_keys = None
-    if check_rep:
+    # vị trí cũ trong cây. Caller (self_play) có thể truyền set tích luỹ để
+    # khỏi copy/pop O(số ply) mỗi nước; nếu không có thì tính như cũ.
+    if history_keys is None and check_rep:
         try:
             if root_board.move_stack:
                 _b = root_board.copy(stack=True)
@@ -270,6 +315,7 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
 
     batch_size = max(1, int(getattr(config, "mcts_batch", 1)))
     sims_done = 0
+    planes_buf = None
     while sims_done < config.num_simulations:
         # 1) Selection: đi xuống đến node chưa mở rộng, gom K node lá.
         #    Node đã chọn nhưng CHƯA mở rộng bị gắn "virtual loss" tạm thời
@@ -279,45 +325,60 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
         #    Virtual loss được gỡ sạch trước khi backup -> số liệu cuối cùng
         #    y như tuần tự.
         pending: Dict[int, Node] = {}
-        virt: Dict[int, int] = {}        # id(node) -> số lần gắn virtual loss
+        paths: List[List[Node]] = []     # đường đi root -> node chờ (virtual loss)
         attempts = 0
-        max_attempts = batch_size * 64   # chống vòng lặp vô hạn (hiếm)
+        max_attempts = batch_size * 4
         while sims_done < config.num_simulations and attempts < max_attempts:
             attempts += 1
             node = root
+            path = [root]
             while node.children:      # node có children -> không terminal
                 node = _select_child(node, cpuct)
+                path.append(node)
             key = id(node)
             if key in pending:
-                if node is root:
-                    break  # root đang chờ (ván mới) -> flush ngay, mở rộng
-                node.W += 1.0          # virtual loss (xem trên)
-                node.N += 1
-                virt[key] = virt.get(key, 0) + 1
-                continue               # chọn lại (sims chưa tính)
+                # Đã chọn hết frontier hiện có (hoặc root mới) -> flush batch
+                # ngay thay vì quay selection hàng trăm lần vô ích.
+                break
             pending[key] = node
+            paths.append(path)
+            # Virtual loss lan truyền cả đường đi (root -> leaf): W += 1,
+            # N += 1 -> Q = -W/N giảm -> các lượt chọn sau trong cùng batch
+            # né node chờ VÀ né luôn tổ tiên đang dồn quá nhiều node chờ.
+            # (Trước đây chỉ gắn ở leaf + vòng lặp chọn lại -> batch 48/64
+            #  kẹt dưới 1 nhánh root, quay selection hàng nghìn lần.)
+            for p in path:
+                p.W += 1.0
+                p.N += 1
             sims_done += 1
             if len(pending) >= batch_size:
                 break
 
         # Gỡ virtual loss TRƯỚC khi đọc/ghi bất kỳ thống kê nào
-        for key, cnt in virt.items():
-            n = pending[key]
-            n.W -= float(cnt)
-            n.N -= cnt
+        for path in paths:
+            for p in path:
+                p.W -= 1.0
+                p.N -= 1
 
         # 2) Evaluation + expansion: 1 lượt forward cho cả lô node cần NN
-        need = [n for n in pending.values() if not n.terminal]
+        for n in pending.values():
+            _prepare_node(n, no_progress, check_rep)
+        need = [n for n in pending.values() if not n._terminal]
         values: Dict[int, float] = {
-            id(n): n.terminal_value for n in pending.values() if n.terminal
+            id(n): n.terminal_value for n in pending.values() if n._terminal
         }
         if need:
-            # prealloc thay np.stack: stack ~1.2ms/lần (874 lần/ván = 1s)
+            # prealloc (tái sử dụng buffer qua các batch) thay np.stack
             p0 = board_to_input(need[0].board, need[0].prev_planes, history,
                                 use_repetition, extended)
-            planes = np.empty((len(need),) + p0.shape, dtype=np.float32)
+            k = len(need)
+            if (planes_buf is None or planes_buf.shape[0] < k
+                    or planes_buf.shape[1:] != p0.shape):
+                planes_buf = np.empty((max(batch_size, k),) + p0.shape,
+                                      dtype=np.float32)
+            planes = planes_buf[:k]
             planes[0] = p0
-            for i in range(1, len(need)):
+            for i in range(1, k):
                 ni = need[i]
                 planes[i] = board_to_input(ni.board, ni.prev_planes, history,
                                            use_repetition, extended)
@@ -328,8 +389,12 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
                     v += _endgame_shaping(n.board)
                 values[id(n)] = v
                 logits = logits_b[i]
-                moves, mask, indices = legal_policy_mask(n.board)
-                move_probs = masked_softmax(logits, mask)[indices].copy()
+                moves = n._legal
+                indices = n._indices
+                if indices is None:
+                    indices = [move_to_index(mv, n.board) for mv in moves]
+                    n._indices = indices
+                move_probs = softmax_indices(logits, indices)
 
                 # Dirichlet noise chỉ thêm ở root để tăng khám phá
                 if n is root and add_noise and moves:
@@ -351,7 +416,7 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
         # 3) Backup cả batch (mate: ưu tiên chiếu hết gần)
         for n in pending.values():
             v = values[id(n)]
-            if (mate_dist and n.terminal
+            if (mate_dist and n._terminal
                     and n.terminal_value == -1.0):
                 _backup(n, -MATE_SCORE_BASE, mate=True)
             else:
