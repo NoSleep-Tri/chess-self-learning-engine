@@ -104,12 +104,22 @@ class Config:
                                  # dấu mỗi nước. 0 = tắt (chỉ nước đầu như cũ)
 
     # ---- "Suy nghĩ": đầu trả lời + lặp K-pass ----------------------------
-    reply_loss_weight: float = 0.3  # trọng số loss reply_head (mask: chỉ vị trí
+    reply_loss_weight: float = 0.1  # trọng số loss reply_head (mask: chỉ vị trí
                                     # teacher PV có label nước trả lời)
+                                    # 0.3 -> 0.1: gradient qua chung trunk day
+                                    # duoc (bat dau tu 0.3 bi hoc top-1 42->31)
+    reply_detach: bool = True       # True: reply_head doc hoi tu trunk DA DETACH
+                                    # (trunk khong bi day boi gradient reply —
+                                    # an toan, head van hoc duoc readout).
+                                    # --no-reply-detach: cho gradient vao trunk
+                                    # (stage sau, can theo doi top-1 that ky)
     think_steps: int = 2            # K-pass: blocks (trọng số chung) áp K lần
                                     # khi "nghĩ lặp". K=1 ≡ não cũ (parity giữ)
-    think_prob: float = 0.2         # xác suất mỗi batch train chạy think_steps
-                                    # (còn lại think=1 -> train K=1 vẫn chiếm chủ đạo)
+    think_prob: float = 0.0         # xác suất mỗi batch train chạy think_steps
+                                    # 0.2 -> 0.0: tat K-pass truoc (stage 1) —
+                                    # 2 iter voi think=2x0.2 bi top-1 42->31;
+                                    # bat lai tu tu (--think-prob 0.1) sau khi
+                                    # on dinh. Con lai think=1 -> K=1 dominate
 
     # ---- Hệ thống --------------------------------------------------------
     device: str = "cpu"

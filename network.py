@@ -68,6 +68,9 @@ class ChessNet(nn.Module):
             nn.Linear(2 * 8 * 8, POLICY_SIZE),
         )
 
+        # detach reply khoi trunk: gradient reply khong day duoc hinh
+        # (mac dinh True — lan dau noi reply vao trunk day top-1 42->31%)
+        self._reply_detach = bool(getattr(config, "reply_detach", True))
         self._fwd = None  # torch.compile(_forward_body) neu enable_compile()
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
@@ -137,7 +140,9 @@ class ChessNet(nn.Module):
         policy = self.policy_head(h)
         value = self.value_head(h).squeeze(-1)
         if with_reply:
-            return policy, value, self.reply_head(h)
+            # reply_doc: gradient chi cap cho reply_head, khong vao trunk
+            rep_in = h.detach() if self._reply_detach else h
+            return policy, value, self.reply_head(rep_in)
         return policy, value
 
     def forward(self, x: torch.Tensor, think: int = 1):
