@@ -200,6 +200,8 @@ def fit(model, opt, config, samples, epochs, lr, batch_size,
         g["lr"] = lr
     # Làm mềm nhãn value như train_dataset/train_epochs (±1 -> ±0.9)
     scale = float(getattr(config, "value_label_scale", 1.0))
+    think_steps = max(1, int(getattr(config, "think_steps", 1)))
+    think_prob = float(getattr(config, "think_prob", 0.0))
     device = next(model.parameters()).device
 
     # ---- tiền xử lý MỘT LẦN cho toàn bộ epochs (thay vì mỗi batch) -------
@@ -249,7 +251,10 @@ def fit(model, opt, config, samples, epochs, lr, batch_size,
                 lp_t = torch.zeros((), device=device)
                 lv_t = ((value - target_v_all[sel]) ** 2).mean()
             else:
-                logits, value = model(planes_all[sel])
+                # "Nghi lap": ty le think_prob chay K-pass (K=1 = ban cu)
+                think = think_steps if (think_steps > 1 and think_prob > 0
+                                        and random.random() < think_prob) else 1
+                logits, value = model(planes_all[sel], think=think)
                 # cross_entropy * mask / B == one-hot CE cũ: dòng skip
                 # (mask=0) đóng góp 0 nhưng vẫn nằm trong mẫu số B — giữ
                 # đúng chuẩn hóa (và gradient) của bản cũ.
@@ -352,7 +357,14 @@ def main() -> None:
     start_iteration = 0
     if resume_ckpt is not None:
         model.load_state_dict(resume_ckpt["model"])
-        optimizer.load_state_dict(resume_ckpt["optimizer"])
+        try:
+            optimizer.load_state_dict(resume_ckpt["optimizer"])
+        except Exception as ex:
+            # Param count doi khi them reply_head -> state Adam cu khong khop.
+            # Khoi tao Adam moi: mat momentum 1 buoc, Adam on lai sau vai tram
+            # buoc (nhanh), doi voi viec bot loi train la khong y nghia.
+            log(f"optimizer state cu khong khop reply_head "
+                f"({ex.__class__.__name__}) -> khoi tao Adam moi", config.log_file)
         buffer.data = deque_from(resume_ckpt["buffer"], config)
         start_iteration = resume_ckpt["iteration"] + 1
         log(f"Tiep tuc tu {config.resume_from} (iteration {start_iteration})",
@@ -404,7 +416,9 @@ def main() -> None:
     log(f"\nCYCLE: sims={config.num_simulations} games={config.games_per_iteration} "
         f"anchor={args.anchor_size}x{args.anchor_epochs}(mirror, lr x{args.anchor_lr_scale}, pool xao) "
         f"dose={args.material_dose} refresh_moi={args.material_every} it "
-        f"teacher_depth={config.teacher_depth} pv={config.teacher_pv_moves}",
+        f"teacher_depth={config.teacher_depth} pv={config.teacher_pv_moves} "
+        f"reply_w={getattr(config, 'reply_loss_weight', 0)} "
+        f"think={getattr(config, 'think_steps', 1)}x{getattr(config, 'think_prob', 0)}",
         config.log_file)
 
     # ---- smoke test -------------------------------------------------------

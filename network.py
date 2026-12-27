@@ -57,8 +57,29 @@ class ChessNet(nn.Module):
             nn.Linear(c, 1),
             nn.Tanh(),
         )
+        # Dau "suy nghi": du doan nuoc TRA LOI tot nhat cua DOI THU
+        # (label tu teacher PV — nuoc ke ngay sau nuoc minh di). Chi tinh
+        # trong forward_full (train) -> predict/export khong tang chi phi.
+        self.reply_head = nn.Sequential(
+            nn.Conv2d(c, 2, 1, bias=False),
+            nn.BatchNorm2d(2),
+            nn.ReLU(),
+            nn.Flatten(),
+            nn.Linear(2 * 8 * 8, POLICY_SIZE),
+        )
 
         self._fwd = None  # torch.compile(_forward_body) neu enable_compile()
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        # Tuong thich noi bo: checkpoint cu (truoc reply_head) van load duoc —
+        # cac tensor thieu la dau moi -> giu nguyen khoi tao ban dau.
+        if strict:
+            missing = set(self.state_dict()) - set(state_dict)
+            if missing and all(k.startswith("reply_head") for k in missing):
+                print(f"  [net] checkpoint cu -> khoi tao reply_head moi "
+                      f"({len(missing)} tensor)", flush=True)
+                strict = False
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def enable_compile(self) -> bool:
         """JIT torch.compile (inductor CPU) cho forward.
@@ -102,20 +123,34 @@ class ChessNet(nn.Module):
                   f"{ex.__class__.__name__}: {str(ex)[:200]}", flush=True)
             return False
 
-    def _forward_body(self, x: torch.Tensor):
+    def _forward_body(self, x: torch.Tensor, think: int = 1,
+                      with_reply: bool = False):
         # channels_last: oneDNN xu ly nhanh hon NCHW (+25% eager,
         # x2 voi inductor). No-op neu input da dung format.
         x = x.to(memory_format=torch.channels_last)
-        x = self.input_conv(x)
-        x = self.blocks(x)
-        policy = self.policy_head(x)
-        value = self.value_head(x).squeeze(-1)
+        h = self.input_conv(x)
+        # "Nghi lặp": blocks (trong so CHUNG) ap think lan. think=1 -> y het
+        # ban cu (bit-identical, brain.html parity giu nguyen); think=2 -> moi
+        # lan lap la mot buoc refine, hoc chung weights (Universal-Transformer).
+        for _ in range(max(1, int(think))):
+            h = self.blocks(h)
+        policy = self.policy_head(h)
+        value = self.value_head(h).squeeze(-1)
+        if with_reply:
+            return policy, value, self.reply_head(h)
         return policy, value
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, think: int = 1):
+        # Dinh dang cu (policy, value) — toan bo call site cu khong doi.
         if self._fwd is None:
-            return self._forward_body(x)
-        return self._fwd(x)
+            return self._forward_body(x, think, False)
+        return self._fwd(x, think, False)
+
+    def forward_full(self, x: torch.Tensor, think: int = 1):
+        """(policy, value, reply) — duong TRAIN; reply = nuoc doi thu tra loi."""
+        if self._fwd is None:
+            return self._forward_body(x, think, True)
+        return self._fwd(x, think, True)
 
     @torch.no_grad()
     def predict(self, planes: np.ndarray) -> tuple[np.ndarray, float]:

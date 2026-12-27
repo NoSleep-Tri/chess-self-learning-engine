@@ -103,6 +103,14 @@ class Config:
                                  # one-hot đúng y chang nước thầy đi + value đổi
                                  # dấu mỗi nước. 0 = tắt (chỉ nước đầu như cũ)
 
+    # ---- "Suy nghĩ": đầu trả lời + lặp K-pass ----------------------------
+    reply_loss_weight: float = 0.3  # trọng số loss reply_head (mask: chỉ vị trí
+                                    # teacher PV có label nước trả lời)
+    think_steps: int = 2            # K-pass: blocks (trọng số chung) áp K lần
+                                    # khi "nghĩ lặp". K=1 ≡ não cũ (parity giữ)
+    think_prob: float = 0.2         # xác suất mỗi batch train chạy think_steps
+                                    # (còn lại think=1 -> train K=1 vẫn chiếm chủ đạo)
+
     # ---- Hệ thống --------------------------------------------------------
     device: str = "cpu"
     num_threads: int = 4

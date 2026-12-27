@@ -133,6 +133,7 @@ def label_positions(engine, positions, config) -> tuple[list, int, object]:
             policy[move_to_index(mv, board)] += wi
         value = float(np.tanh(cps.max() / vscale))
         examples.append((planes, policy, value))
+        root_i = len(examples) - 1  # root co the nhan reply = nuoc dau tien cua PV
 
         # ---- Chuỗi PV: mạng học ĐÚNG Y CHANG N nước tiếp theo của thầy ----
         if pv_moves >= 2:
@@ -152,6 +153,7 @@ def label_positions(engine, positions, config) -> tuple[list, int, object]:
                     # raw = lịch sử TRƯỚC vị trí b2 hiện tại (board_to_input
                     # tự append position hiện tại -> không được để trùng)
                     raw = [encode_board(board, use_rep, ext)]
+                    chain = []
                     for idx in range(1, min(pv_moves, len(best_pv))):
                         mv = best_pv[idx]
                         if b2.is_game_over() or mv not in b2.legal_moves:
@@ -160,10 +162,23 @@ def label_positions(engine, positions, config) -> tuple[list, int, object]:
                         pol = np.zeros(POLICY_SIZE, dtype=np.float64)
                         pol[move_to_index(mv, b2)] = 1.0  # y chang nước thầy đi
                         val_k = value if idx % 2 == 0 else -value  # đổi bên -> đổi dấu
-                        examples.append((planes_k, pol, val_k))
-                        n_chain += 1
+                        chain.append((planes_k, pol, val_k))
                         raw.append(encode_board(b2, use_rep, ext))
                         b2.push(mv)
+                    # ---- Label "nuoc TRA LOI" (dau suy nghi reply_head) ----
+                    # Vi tri o ply t duoc nhan nuoc doi thu se di ply t+1:
+                    # = argmax policy cua vi tri KE SAU trong chuoi.
+                    for j, item in enumerate(chain):
+                        if j + 1 < len(chain):
+                            rep = int(np.argmax(chain[j + 1][1]))
+                            examples.append(item + (rep,))
+                        else:
+                            examples.append(item)  # cuoi chuoi -> khong biet reply
+                        n_chain += 1
+                    if chain:
+                        # root tra loi = nuoc dau tien doi thu di (chain[0])
+                        examples[root_i] = examples[root_i] + (
+                            int(np.argmax(chain[0][1])),)
     return examples, n_chain, engine
 
 

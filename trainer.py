@@ -73,6 +73,20 @@ def _dense_values(samples, scale: float, device) -> torch.Tensor:
                         dtype=torch.float32, device=device)
 
 
+def _dense_replies(samples, device) -> torch.Tensor:
+    """Nhãn nước TRA LOI (chi so nuoc doi thu di tiep) -> (N,) long.
+
+    -1 = khong co nhan (mask): chi vi du teacher PV co o [3] (so nguyen);
+    data self-play (3 tuple) / data nguoi (4 tuple nhung [3] = legal array,
+    ndim > 0) deu bi loai bo.
+    """
+    out = torch.full((len(samples),), -1, dtype=torch.long, device=device)
+    for i, e in enumerate(samples):
+        if len(e) > 3 and np.ndim(e[3]) == 0:
+            out[i] = int(e[3])
+    return out
+
+
 def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int):
     """Train `epochs_per_iteration` epoch trên buffer. Trả về dict loss hoặc None."""
     if len(buffer) == 0:
@@ -84,7 +98,7 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
 
     device = next(model.parameters()).device
     model.train()
-    total_policy = total_value = total = 0.0
+    total_policy = total_value = total_reply = total = 0.0
     steps = 0
 
     # Làm mềm nhãn value (±1 -> ±value_label_scale) ngay lúc tính loss:
@@ -95,6 +109,11 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
     planes_all = _stack_planes(data, device)
     target_p_all = _dense_policies(data, device)
     target_v_all = _dense_values(data, scale, device)
+    target_r_all = _dense_replies(data, device)
+
+    think_steps = max(1, int(getattr(config, "think_steps", 1)))
+    think_prob = float(getattr(config, "think_prob", 0.0))
+    reply_w = float(getattr(config, "reply_loss_weight", 0.0))
 
     for _ in range(config.epochs_per_iteration):
         indices = list(range(len(data)))
@@ -109,11 +128,23 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
             planes = planes_all[sel]
             target_p = target_p_all[sel]
             target_v = target_v_all[sel]
+            target_r = target_r_all[sel]
 
-            logits, value = model(planes)
+            # "Nghi lap" (K-pass): ty le think_prob chay think_steps lan,
+            # con lai think=1 -> K van duoc huyen luyen (chi it hon)
+            think = think_steps if (think_steps > 1 and think_prob > 0
+                                    and random.random() < think_prob) else 1
+
+            logits, value, reply = model.forward_full(planes, think=think)
             loss_policy = -(target_p * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
             loss_value = ((value - target_v) ** 2).mean()
-            loss = loss_policy + loss_value
+            # Reply: mat nuoc doi thu TRA LOI — chi vi tri co label (teacher PV)
+            mask = target_r >= 0
+            if mask.any():
+                loss_reply = F.cross_entropy(reply[mask], target_r[mask])
+            else:
+                loss_reply = torch.zeros((), device=device)
+            loss = loss_policy + loss_value + reply_w * loss_reply
 
             optimizer.zero_grad()
             loss.backward()
@@ -121,6 +152,7 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
 
             total_policy += loss_policy.item()
             total_value += loss_value.item()
+            total_reply += loss_reply.item()
             total += loss.item()
             steps += 1
 
@@ -130,6 +162,7 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
         "lr": lr,
         "policy_loss": total_policy / steps,
         "value_loss": total_value / steps,
+        "reply_loss": total_reply / steps,
         "total_loss": total / steps,
         "steps": steps,
     }
