@@ -210,7 +210,10 @@ def evaluate(model, samples, config, batch_size=512) -> dict:
             n += 1
             if value != 0:
                 pred = 1 if values[i] > 0 else -1
-                v_ok += pred == int(value)
+                # nhan value la so THUC (vd +0.74 sau khi tron quan luc):
+                # int(0.74) == 0 tung lam moi nhan khac 0 bi tinh SAI -> chi
+                # 39.8% "dung dau" gia tao.
+                v_ok += pred == (1 if value > 0 else -1)
                 v_n += 1
             v_abs += abs(values[i] - value * 0.9)
     return {

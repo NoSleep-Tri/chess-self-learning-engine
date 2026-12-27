@@ -33,6 +33,11 @@ class Config:
     detect_repetition: bool = True  # kết thúc ván khi lặp đủ lần (FIDE)
     repetition_count: int = 3       # 3 = FIDE; 5 = luật tự động hoà mở rộng
     avoid_repetition: bool = True   # lọc nước dẫn tới vị trí đã thấy (phá vòng lặp)
+    mcts_avoid_repetition: bool = True  # coi nước lặp trong cây MCTS là hoà (0.0)
+    mcts_mate_distance: bool = True     # ưu tiên mate gần (mate-in-1 > mate-in-3) + điểm mate > mọi giá trị mạng
+    mcts_endgame_shaping: bool = False  # (thu nghiem, mac dinh TAT) thuong ep vua ra bien
+                                        # + keo vua gan: bench KQK/KQK2/KRK 64 sims
+                                        # 6/9 mate vs 7/9 khi tat -> khong giup, tat
     dirichlet_alpha: float = 0.3    # noise ở root (khuyến khích khám phá)
     dirichlet_epsilon: float = 0.25
     mcts_batch: int = 16            # số node đánh giá chung 1 lượt forward NN

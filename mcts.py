@@ -19,6 +19,7 @@ import chess
 import numpy as np
 
 from chess_game import (
+    PIECE_VALUES,
     POLICY_SIZE,
     board_to_input,
     cheap_terminal_value,
@@ -29,15 +30,65 @@ from chess_game import (
 )
 
 
+# Điểm "chiếu hết" trong MCTS: bất kỳ mate nào (kể cả mate xa) cũng phải
+# lớn hơn giá trị mạng (~±0.9) -> đảm bảo engine chọn đường ép mate khi tìm
+# thấy; trừ dần 1 mỗi ply khi backup -> mate gần được ưu tiên hơn mate xa
+# (mate-in-1 = 999 > mate-in-3 = 997 > ... > mọi giá trị thường).
+MATE_SCORE_BASE = 1000.0
+
+
+def _endgame_shaping(board: chess.Board) -> float:
+    """Thưởng nhỏ cho tiến trình 'chốt' thế thắng lớn (góc nhìn bên đang đi).
+
+    Vấn đề thực tế: value head chấm mọi thế hơn quân nặng đều ≈ +0.7..0.9
+    (bão hoà), MCTS 128-1024 sims không đủ sâu để tự tìm chiếu hết KQK/KRK
+    -> engine đi lang thang tới CAP/MAX_PLIES (đo trên brain_latest: KQK 128
+    sims không mate nổi trong 100 ply). Shaping chỉ bật khi:
+      - bên đi hơn ≥ 5 điểm quân (không tính vua),
+      - bên đi có Hậu/Xe, đối phương KHÔNG còn Hậu/Xe (thế chốt cơ bản).
+    Khi đó cộng tối đa ~0.18: ép vua đối phương ra biên + kéo vua mình lại
+    gần. Đủ để phá thế bằng nhau của value head mà không làm lệch khai cuộc
+    hay thế đang cân bằng (trả 0.0).
+
+    LƯU Ý: bench 64 sims (KQK/KQK2/KRK x 3 seed) cho thấy chỉ mate_distance +
+    tree repetition đã 7/9 mate; bật shaping còn 6/9 -> giữ OPT-IN, mặc định
+    TẮT (mcts_endgame_shaping=False). Chưa chứng minh có lợi.
+    """
+    stm = board.turn
+    opp = not stm
+    # Bên đi phải có Hậu/Xe; đối phương không còn Hậu/Xe
+    if (len(board.pieces(chess.QUEEN, stm)) + len(board.pieces(chess.ROOK, stm))) == 0:
+        return 0.0
+    if (len(board.pieces(chess.QUEEN, opp)) + len(board.pieces(chess.ROOK, opp))) > 0:
+        return 0.0
+    diff = 0
+    for pt, val in PIECE_VALUES.items():
+        diff += val * (len(board.pieces(pt, stm)) - len(board.pieces(pt, opp)))
+    if diff < 5:
+        return 0.0
+    ek = board.king(opp)
+    ok = board.king(stm)
+    if ek is None or ok is None:
+        return 0.0
+    ek_f, ek_r = chess.square_file(ek), chess.square_rank(ek)
+    edge = min(ek_f, 7 - ek_f, ek_r, 7 - ek_r)  # 0 = biên, 3 = trung tâm
+    ok_f, ok_r = chess.square_file(ok), chess.square_rank(ok)
+    kd = max(abs(ok_f - ek_f), abs(ok_r - ek_r))
+    drive = (3.0 - edge) / 3.0                 # 0..1: ép vua ra biên
+    approach = max(0.0, 1.0 - max(0, kd - 2) / 5.0)  # 1 khi vua ≤2 ô
+    return 0.10 * drive + 0.08 * approach
+
+
 class Node:
     __slots__ = ("_board", "prev_planes", "parent", "prior", "move",
                  "children", "W", "N", "_terminal", "terminal_value",
-                 "no_progress")
+                 "no_progress", "_key", "history_keys", "check_rep")
 
     def __init__(self, board: Optional[chess.Board],
                  prev_planes: List[np.ndarray],
                  parent: Optional["Node"] = None, prior: float = 0.0,
-                 move: Optional[chess.Move] = None, no_progress: int = 100):
+                 move: Optional[chess.Move] = None, no_progress: int = 100,
+                 check_rep: bool = False):
         # board = None với node con: chỉ materialise khi THẬT SỰ được thăm
         # (96% node con không bao giờ được chọn -> tiết kiệm ~470k Board.copy
         # mỗi ván; profil đo 74% thời gian self-play nằm ở Board.copy).
@@ -52,6 +103,13 @@ class Node:
         self._terminal = None          # tính lazy: outcome() rất tốn CPU
         self.terminal_value = None
         self.no_progress = no_progress
+        # Phát hiện lặp nước TRONG cây (và với lịch sử ván thật ở root):
+        # bàn cờ trong cây copy stack=False nên không có lịch sử; thay vào đó
+        # so key với các node tổ tiên + root.history_keys. Lặp -> coi là hoà
+        # (0.0) thay vì để mạng chấm +0.9 và tiêu hết sims vào nước lặp.
+        self._key = None
+        self.history_keys = None       # chỉ root dùng (frozenset key trước root)
+        self.check_rep = check_rep
 
     @property
     def board(self) -> chess.Board:
@@ -68,9 +126,27 @@ class Node:
         return self._board
 
     @property
+    def key(self):
+        if self._key is None:
+            self._key = self.board._transposition_key()
+        return self._key
+
+    @property
     def terminal(self) -> bool:
         if self._terminal is None:
             value = cheap_terminal_value(self.board, self.no_progress)
+            if value is None and self.check_rep:
+                key = self.key
+                anc = self.parent
+                while anc is not None:
+                    if anc.key == key:
+                        value = 0.0      # lặp vị trí tổ tiên trong cây -> hoà
+                        break
+                    if anc.parent is None and anc.history_keys:
+                        if key in anc.history_keys:
+                            value = 0.0  # lặp vị trí đã có trước root -> hoà
+                            break
+                    anc = anc.parent
             self._terminal = value is not None
             self.terminal_value = value
         return self._terminal
@@ -103,12 +179,20 @@ def _select_child(node: Node, cpuct: float) -> Node:
     return best
 
 
-def _backup(node: Optional[Node], value: float) -> None:
-    """value là giá trị từ góc nhìn của `node`; đảo dấu khi đi lên."""
+def _backup(node: Optional[Node], value: float,
+            mate: bool = False) -> None:
+    """value là giá trị từ góc nhìn của `node`; đảo dấu khi đi lên.
+
+    `mate=True`: giá trị chiếu hết (bắt đầu từ ±MATE_SCORE_BASE ở node kết
+    thúc); mỗi bước lên gần root giảm biên độ 1 -> root nhận ±(BASE - dist):
+    mate-in-1 (999) > mate-in-3 (997) > ... > mọi giá trị mạng (~±0.9).
+    """
     while node is not None:
         node.W += value
         node.N += 1
         value = -value
+        if mate:
+            value -= 1.0 if value > 0 else -1.0
         node = node.parent
 
 
@@ -144,6 +228,24 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
     no_progress = getattr(config, "no_progress_plies", 60)
     use_repetition = getattr(config, "use_repetition_plane", False)
     extended = getattr(config, "extended_state", False)
+    check_rep = bool(getattr(config, "mcts_avoid_repetition", True))
+    mate_dist = bool(getattr(config, "mcts_mate_distance", True))
+    shaping = bool(getattr(config, "mcts_endgame_shaping", True))
+
+    # Key các vị trí TRƯỚC root (lịch sử ván thật) -> phát hiện nước quay lại
+    # vị trí cũ trong cây. Chỉ làm 1 lần/lượt MCTS (O(số ply), rẻ).
+    history_keys = None
+    if check_rep:
+        try:
+            if root_board.move_stack:
+                _b = root_board.copy(stack=True)
+                _keys = set()
+                while _b.move_stack:
+                    _b.pop()
+                    _keys.add(_b._transposition_key())
+                history_keys = frozenset(_keys)
+        except Exception:
+            history_keys = None
 
     # ---- Tree reuse: nhận lại cây con đã có ----
     root = reuse_root
@@ -157,7 +259,11 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
         if root.terminal:
             root = None  # ván đã kết thúc -> không reuse, dựng lại bình thường
     if root is None:
-        root = Node(root_board, root_prev_planes, no_progress=no_progress)
+        root = Node(root_board, root_prev_planes, no_progress=no_progress,
+                    check_rep=check_rep)
+    else:
+        root.check_rep = check_rep
+    root.history_keys = history_keys
     if add_noise and root.children:
         # root đã được mở rộng từ lượt trước -> blend noise vào prior cũ
         _blend_root_noise(root, config)
@@ -217,7 +323,10 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
                                            use_repetition, extended)
             logits_b, vals_b = network.predict_batch(planes)
             for i, n in enumerate(need):
-                values[id(n)] = float(vals_b[i])
+                v = float(vals_b[i])
+                if shaping:
+                    v += _endgame_shaping(n.board)
+                values[id(n)] = v
                 logits = logits_b[i]
                 moves, mask, indices = legal_policy_mask(n.board)
                 move_probs = masked_softmax(logits, mask)[indices].copy()
@@ -236,16 +345,23 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
                     # board=None: materialise lazy khi node được thăm
                     n.children[move] = Node(
                         None, child_prev, parent=n, prior=float(p), move=move,
-                        no_progress=no_progress,
+                        no_progress=no_progress, check_rep=check_rep,
                     )
 
-        # 3) Backup cả batch
+        # 3) Backup cả batch (mate: ưu tiên chiếu hết gần)
         for n in pending.values():
-            _backup(n, values[id(n)])
+            v = values[id(n)]
+            if (mate_dist and n.terminal
+                    and n.terminal_value == -1.0):
+                _backup(n, -MATE_SCORE_BASE, mate=True)
+            else:
+                _backup(n, v)
 
     # Policy target = phân phối số lượt thăm ở root
     root_moves = list(root.children.keys())
-    root_value = root.Q
+    # điểm mate dùng thang ±MATE_SCORE_BASE nội bộ -> kẹp để value báo ra
+    # (UI/self-play) vẫn trong [-1, 1]
+    root_value = max(-1.0, min(1.0, root.Q))
     if root_moves:
         counts = np.array([root.children[m].N for m in root_moves], dtype=np.float64)
         total = counts.sum()
