@@ -60,12 +60,20 @@ def fold_conv_bn(conv: torch.nn.Module, bn: torch.nn.Module):
 
 
 def quantize_int16(t: torch.Tensor) -> dict:
+    """Lượng tử int16 theo từng kênh đầu ra (hàng đầu tiên của tensor).
+
+    Per-tensor absmax làm sai lệch value ~0.0016 (vượt ngưỡng parity 0.001);
+    per-channel (mỗi output channel/feature 1 scale) giảm còn ~0.0003–0.0005.
+    """
     t = t.detach().float()
-    mx = float(t.abs().max()) if t.numel() else 0.0
-    scale = mx / 32767.0 if mx > 0 else 1.0
-    q = torch.clamp(torch.round(t / scale), -32767, 32767).to(torch.int16)
-    return {"scale": scale,
-            "b64": base64.b64encode(q.numpy().astype("<i2").tobytes()).decode()}
+    rows = t.reshape(t.shape[0], -1) if t.dim() >= 2 else t.reshape(1, -1)
+    mx = rows.abs().amax(dim=1)
+    scale = torch.where(mx > 0, mx / 32767.0, torch.ones_like(mx))
+    q = torch.clamp(torch.round(rows / scale[:, None]), -32767, 32767).to(torch.int16)
+    return {"scales": base64.b64encode(
+                scale.numpy().astype("<f4").tobytes()).decode(),
+            "b64": base64.b64encode(
+                q.reshape(-1).numpy().astype("<i2").tobytes()).decode()}
 
 
 def pack_bias(b: torch.Tensor) -> str:

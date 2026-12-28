@@ -120,7 +120,13 @@ function b64bytes(s){ const bin = atob(s), a = new Uint8Array(bin.length);
 function dequant(o){ const bytes = b64bytes(o.b64);
   const n = bytes.length/2, out = new Float32Array(n);
   const i16 = new Int16Array(bytes.buffer, bytes.byteOffset, n);
-  for (let i=0;i<n;i++) out[i] = i16[i] * o.scale; return out; }
+  if (o.scales){ const sb = b64bytes(o.scales);
+    const sc = new Float32Array(sb.buffer, sb.byteOffset, sb.byteLength/4);
+    const per = n / sc.length;
+    for (let i=0;i<n;i++) out[i] = i16[i] * sc[(i/per)|0];
+  } else { const s = o.scale;
+    for (let i=0;i<n;i++) out[i] = i16[i] * s; }
+  return out; }
 function f32(b64){ const bytes = b64bytes(b64);
   return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength/4); }
 function prep(o){ return { w: dequant(o.w), b: f32(o.b) }; }
