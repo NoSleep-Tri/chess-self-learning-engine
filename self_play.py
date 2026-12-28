@@ -9,7 +9,7 @@ import chess
 import numpy as np
 
 from chess_game import (board_to_input, cheap_terminal_value,
-                        material_z, next_prev_planes)
+                        material_z, move_to_index, next_prev_planes)
 from mcts import run_mcts
 
 
@@ -176,7 +176,12 @@ def play_game(network, config, collect_positions: bool = False):
         planes = board_to_input(board, prev_planes, config.history,
                                 use_repetition, extended)
         player_sign = 1 if board.turn == chess.WHITE else -1
-        examples.append((planes, result.policy_target.copy(), player_sign))
+        # Lưu kèm chỉ số mọi nước hợp lệ (masked CE khi train, khỏi phải
+        # giải mã lại bàn từ planes; data người cũng dùng đúng định dạng này)
+        legal_idx = np.asarray([move_to_index(m, board)
+                                for m in board.legal_moves], dtype=np.int64)
+        examples.append((planes, result.policy_target.copy(), player_sign,
+                         legal_idx))
         if collect_positions:
             positions.append((board.copy(), planes))
 
@@ -224,8 +229,8 @@ def play_game(network, config, collect_positions: bool = False):
     if ended_by_cap and mode == "discard":
         training = []  # hành vi cũ (discard_truncated): bỏ dữ liệu ván cắt
     else:
-        training = [(planes, policy, sign * z)
-                    for planes, policy, sign in examples]
+        training = [(planes, policy, sign * z, legal)
+                    for planes, policy, sign, legal in examples]
     info = {"plies": move_number, "result": z, "reason": reason}
     if collect_positions:
         return training, info, positions

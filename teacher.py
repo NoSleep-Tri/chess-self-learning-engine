@@ -132,7 +132,9 @@ def label_positions(engine, positions, config) -> tuple[list, int, object]:
         for (mv, _), wi in zip(scored, w):
             policy[move_to_index(mv, board)] += wi
         value = float(np.tanh(cps.max() / vscale))
-        examples.append((planes, policy, value))
+        legal_root = np.asarray([move_to_index(m, board)
+                                 for m in board.legal_moves], dtype=np.int64)
+        examples.append((planes, policy, value, legal_root))
         root_i = len(examples) - 1  # root co the nhan reply = nuoc dau tien cua PV
 
         # ---- Chuỗi PV: mạng học ĐÚNG Y CHANG N nước tiếp theo của thầy ----
@@ -162,7 +164,10 @@ def label_positions(engine, positions, config) -> tuple[list, int, object]:
                         pol = np.zeros(POLICY_SIZE, dtype=np.float64)
                         pol[move_to_index(mv, b2)] = 1.0  # y chang nước thầy đi
                         val_k = value if idx % 2 == 0 else -value  # đổi bên -> đổi dấu
-                        chain.append((planes_k, pol, val_k))
+                        legal_k = np.asarray([move_to_index(m, b2)
+                                              for m in b2.legal_moves],
+                                             dtype=np.int64)
+                        chain.append((planes_k, pol, val_k, legal_k))
                         raw.append(encode_board(b2, use_rep, ext))
                         b2.push(mv)
                     # ---- Label "nuoc TRA LOI" (dau suy nghi reply_head) ----

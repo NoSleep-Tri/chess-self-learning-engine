@@ -11,10 +11,23 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from chess_game import POLICY_SIZE
+from chess_game import POLICY_SIZE, legal_indices_from_planes
 
 
 Example = Tuple[np.ndarray, np.ndarray, float]  # (planes, policy_target, value)
+
+
+def example_legal_indices(e, extended: bool = True,
+                          history: int = 1) -> np.ndarray | None:
+    """Chỉ số mọi nước hợp lệ của 1 ví dụ buffer (hoặc None nếu không có).
+
+    Định dạng mới: (..., [3] = mảng legal) — data người, self-play, thầy.
+    Ví dụ cũ (self-play 3-tuple, thầy 4-tuple nhãn reply) chưa lưu mảng
+    legal -> giải mã bàn từ planes (chính xác, chậm hơn ~0.5ms/vị trí).
+    """
+    if len(e) > 3 and np.ndim(e[3]) > 0:
+        return np.asarray(e[3], dtype=np.int64)
+    return legal_indices_from_planes(e[0], extended, history)
 
 
 class ReplayBuffer:
@@ -82,7 +95,10 @@ def _dense_replies(samples, device) -> torch.Tensor:
     """
     out = torch.full((len(samples),), -1, dtype=torch.long, device=device)
     for i, e in enumerate(samples):
-        if len(e) > 3 and np.ndim(e[3]) == 0:
+        # Mới: reply ở [4] (vì [3] = mảng legal). Cũ: reply ở [3] (số nguyên).
+        if len(e) > 4 and np.ndim(e[4]) == 0:
+            out[i] = int(e[4])
+        elif len(e) == 4 and np.ndim(e[3]) == 0:
             out[i] = int(e[3])
     return out
 
@@ -110,6 +126,10 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
     target_p_all = _dense_policies(data, device)
     target_v_all = _dense_values(data, scale, device)
     target_r_all = _dense_replies(data, device)
+    ext = bool(getattr(config, "extended_state", False))
+    hist = int(getattr(config, "history", 1))
+    legal_all = [example_legal_indices(e, ext, hist) for e in data]
+    masked_any = any(li is not None and li.size > 0 for li in legal_all)
 
     think_steps = max(1, int(getattr(config, "think_steps", 1)))
     think_prob = float(getattr(config, "think_prob", 0.0))
@@ -136,6 +156,21 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
                                     and random.random() < think_prob) else 1
 
             logits, value, reply = model.forward_full(planes, think=think)
+            if masked_any:
+                # CE CHỈ trên nước hợp lệ (đúng thước đo eval/MCTS). Mask
+                # thêm support của target để không bao giờ -inf nếu dữ liệu
+                # lệch (an toàn). Ví dụ không có legal -> giữ nguyên 4672.
+                sel_list = sel.tolist()
+                mask_np = np.zeros((len(sel_list), POLICY_SIZE), dtype=np.bool_)
+                for r, i in enumerate(sel_list):
+                    li = legal_all[i]
+                    if li is None or li.size == 0:
+                        mask_np[r] = True
+                    else:
+                        mask_np[r, li] = True
+                legal_mask = torch.from_numpy(mask_np).to(device)
+                legal_mask |= (target_p > 0)
+                logits = logits.masked_fill(~legal_mask, -1e9)
             loss_policy = -(target_p * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
             loss_value = ((value - target_v) ** 2).mean()
             # Reply: mat nuoc doi thu TRA LOI — chi vi tri co label (teacher PV)

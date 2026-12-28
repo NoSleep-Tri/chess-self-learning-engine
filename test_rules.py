@@ -104,11 +104,12 @@ print("3b) en passant e5d6: ma hoa round-trip ok, MCTS co the chon")
 # ---- 4. Self-play chay tron van, example co dang dung ----
 examples, info = play_game(net, cfg)
 assert info["plies"] > 0
-for planes, policy, z in examples:
+for planes, policy, z, legal in examples:
     assert planes.shape == (cfg.history * 14, 8, 8)
     assert policy.shape == (POLICY_SIZE,)
     assert abs(float(policy.sum()) - 1.0) < 1e-5
     assert -1.0 <= z <= 1.0   # material label co the la +-0.83 (khong chi +-1/0)
+    assert legal.ndim == 1 and len(legal) > 0
 print(f"4) Self-play: {info}, {len(examples)} examples hop le")
 
 # ---- 5. State representation: side-to-move + castling + en passant ----
@@ -145,7 +146,7 @@ cfg_mat = dataclasses.replace(cfg, max_plies=3, truncated_label="material",
                               opening_random_plies=0)
 kept, info_mat = play_game(net, cfg_mat)
 assert info_mat["reason"] == "MAX_PLIES" and len(kept) > 0, info_mat
-for planes, policy, z_mat in kept:
+for planes, policy, z_mat, legal_k in kept:
     assert abs(float(z_mat)) <= 1.0  # nhan material nam trong [-1, 1]
 # the khoi diem (quan luc can bang) -> nhan gan 0, khong phai hoa gia/-1
 b_start = chess.Board()
@@ -158,7 +159,7 @@ cfg_open = dataclasses.replace(cfg, max_plies=30, opening_random_plies=6,
                                truncated_label="material")
 ex_open, info_open = play_game(net, cfg_open)
 assert info_open["plies"] > 0
-for planes, policy, z in ex_open:
+for planes, policy, z, legal_o in ex_open:
     assert planes.shape == (cfg.history * 14, 8, 8)
     assert abs(float(policy.sum()) - 1.0) < 1e-5
 print("6) Van cat: discard bo du lieu; material giu du lieu + nhan can bang; opening ngau nhien hop le")

@@ -63,13 +63,14 @@ try:
 except Exception:
     pass
 
-from chess_game import board_to_input, index_to_move, move_to_index
+from chess_game import (POLICY_SIZE, board_to_input, index_to_move,
+                        move_to_index)
 from config import Config
 from network import ChessNet
 from self_play import play_game
 from teacher import run_teacher_phase
-from trainer import (ReplayBuffer, current_lr, load_checkpoint, train_epochs,
-                     _stack_planes)
+from trainer import (ReplayBuffer, current_lr, example_legal_indices,
+                     load_checkpoint, train_epochs, _stack_planes)
 from train import log, prune_snapshots, safe_save
 from train_dataset import evaluate, fmt, generate_material, load_jsonl
 
@@ -223,6 +224,7 @@ def fit(model, opt, config, samples, epochs, lr, batch_size,
         # nhãn policy: sparse int HOẶC one-hot dense -> chỉ số nước
         # (dense: argmax — đúng như bản cũ dựng one-hot tại argmax)
         tgt = torch.empty(len(samples), dtype=torch.long, device=device)
+        tgt_list = []
         for i, e in enumerate(samples):
             raw = e[1]
             if np.ndim(raw) == 0:
@@ -230,7 +232,11 @@ def fit(model, opt, config, samples, epochs, lr, batch_size,
             else:
                 pidx = int(np.argmax(raw)) if np.any(raw) else -1
             tgt[i] = pidx
+            tgt_list.append(pidx)
         tgt_mask = (tgt >= 0).float()
+        ext = bool(getattr(config, "extended_state", False))
+        hist = int(getattr(config, "history", 1))
+        legal_all = [example_legal_indices(e, ext, hist) for e in samples]
 
     stats = {"policy_loss": 0.0, "value_loss": 0.0, "steps": 0}
     # idx tạo MỘT LẦN ngoài vòng epoch — trùng y bản cũ (shuffle in-place
@@ -255,6 +261,22 @@ def fit(model, opt, config, samples, epochs, lr, batch_size,
                 think = think_steps if (think_steps > 1 and think_prob > 0
                                         and random.random() < think_prob) else 1
                 logits, value = model(planes_all[sel], think=think)
+                # CE CHỈ trên nước hợp lệ (trước đây 4672 -> top-1 kẹt ~39%
+                # dù RL/anchor train loss giảm; xem đợt boost 52.7%).
+                # Dòng policy=-1 (dose) vẫn tính nhưng ×0 như cũ.
+                sel_list = sel.tolist()
+                mask_np = np.zeros((len(sel_list), POLICY_SIZE), dtype=np.bool_)
+                for r, i in enumerate(sel_list):
+                    ti = tgt_list[i]
+                    li = legal_all[i]
+                    if li is None or li.size == 0:
+                        mask_np[r] = True
+                    else:
+                        mask_np[r, li] = True
+                    if ti >= 0:
+                        mask_np[r, ti] = True
+                legal_mask = torch.from_numpy(mask_np).to(device)
+                logits = logits.masked_fill(~legal_mask, -1e9)
                 # cross_entropy * mask / B == one-hot CE cũ: dòng skip
                 # (mask=0) đóng góp 0 nhưng vẫn nằm trong mẫu số B — giữ
                 # đúng chuẩn hóa (và gradient) của bản cũ.
@@ -333,7 +355,6 @@ def main() -> None:
     config = Config.from_args()
 
     os.makedirs(config.checkpoint_dir, exist_ok=True)
-    config.to_json(os.path.join(config.checkpoint_dir, "config.json"))
 
     # ---- resume ----------------------------------------------------------
     resume_ckpt = None
@@ -344,6 +365,7 @@ def main() -> None:
         config.num_blocks = saved.num_blocks
         config.history = saved.history
         config.extended_state = getattr(saved, "extended_state", False)
+    config.to_json(os.path.join(config.checkpoint_dir, "config.json"))
 
     torch.manual_seed(config.seed)
     np.random.seed(config.seed)

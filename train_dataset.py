@@ -257,6 +257,17 @@ def train(model, samples, config, epochs, lr, batch_size,
             target_v = torch.tensor([e[2] * scale for e in batch],
                                     dtype=torch.float32)
             logits, value = model(planes)
+            # CE chỉ trên nước hợp lệ (e[3] = mảng legal của data người /
+            # quân lực; thiếu thì giữ mask toàn phần như bản cũ)
+            mask = torch.zeros_like(target_p, dtype=torch.bool)
+            for r, e in enumerate(batch):
+                if len(e) > 3 and np.ndim(e[3]) > 0:
+                    mask[r, torch.from_numpy(
+                        np.asarray(e[3], dtype=np.int64))] = True
+                    mask[r] |= target_p[r] > 0
+                else:
+                    mask[r] = True
+            logits = logits.masked_fill(~mask, -1e9)
             lp = -(target_p * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
             lv = ((value.view(-1) - target_v) ** 2).mean()
             loss = lp + lv

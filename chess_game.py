@@ -271,6 +271,58 @@ def masked_softmax(logits: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return exps / total
 
 
+def board_from_planes(planes: np.ndarray, extended: bool = True,
+                      history: int = 1) -> Optional[chess.Board]:
+    """Dựng lại `chess.Board` từ planes (chỉ cần để suy ra nước hợp lệ).
+
+    Chỉ hỗ trợ extended_state=True (có kênh side-to-move 19 + nhập thành
+    14-17 + en passant 18). Các trường không ảnh hưởng tập nước hợp lệ
+    (halfmove clock, repetition) được bỏ qua. Lịch sử nhiều vị trí: chỉ
+    lấy khối K kênh CUỐI (vị trí hiện tại).
+    """
+    if not extended:
+        return None
+    k = planes_count(True)
+    arr = np.asarray(planes, dtype=np.float32)
+    cur = arr[-k:].reshape(k, 64)
+    board = chess.Board(None)
+    white_turn = bool(cur[19, 0] > 0.5)
+    board.turn = chess.WHITE if white_turn else chess.BLACK
+    own_color = board.turn
+    opp_color = not own_color
+    for pi, pt in enumerate(PIECE_TYPES):
+        for sq in np.flatnonzero(cur[pi] > 0.5):
+            board.set_piece_at(int(sq), chess.Piece(pt, own_color))
+        for sq in np.flatnonzero(cur[pi + 6] > 0.5):
+            board.set_piece_at(int(sq), chess.Piece(pt, opp_color))
+    rights = 0
+    if cur[14, 0] > 0.5:
+        rights |= chess.BB_H1
+    if cur[15, 0] > 0.5:
+        rights |= chess.BB_A1
+    if cur[16, 0] > 0.5:
+        rights |= chess.BB_H8
+    if cur[17, 0] > 0.5:
+        rights |= chess.BB_A8
+    board.castling_rights = rights
+    if np.any(cur[18] > 0.5):
+        board.ep_square = int(np.argmax(cur[18]))
+    return board
+
+
+def legal_indices_from_planes(planes: np.ndarray, extended: bool = True,
+                              history: int = 1) -> Optional[np.ndarray]:
+    """Chỉ số policy của mọi nước hợp lệ suy từ planes; None nếu không hỗ trợ."""
+    try:
+        board = board_from_planes(planes, extended, history)
+        if board is None:
+            return None
+        _, indices = legal_moves_indices(board)
+        return np.asarray(indices, dtype=np.int64)
+    except Exception:
+        return None
+
+
 def cheap_terminal_value(board: chess.Board, no_progress: int = 100) -> Optional[float]:
     """Giá trị kết quả rẻ từ góc nhìn bên đang đi; None nếu chưa kết thúc.
 
