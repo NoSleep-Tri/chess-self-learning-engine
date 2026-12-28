@@ -12,9 +12,12 @@ Engine cờ vua phát triển theo **3 giai đoạn**, đều chạy được tr
 > thắng/thua), không phải nguồn tri thức cờ vua. Tri thức đến từ dữ liệu ván
 > thật (giai đoạn 1–2) và từ tự chơi + thầy (giai đoạn 3).
 
-**Trạng thái (18/12/2026):** top-1 **51,2%** trên 162k vị trí data gộp (đang
-dạy tiếp 10 epoch); giá trị quân đã học (thiếu hậu ±0,7, thiếu xe ±0,5);
-`brain.html` đã xuất + parity. Chi tiết ở mục 17.
+**Trạng thái (28/12/2026):** top-1 **52,7%** (top-3 76,0% / top-5 84,4%,
+value đúng dấu 81,1%, MAE 0,430) trên 301k vị trí data gộp bằng boost có
+giám sát với CE **chỉ trên nước hợp lệ**; vòng RL tiếp tục từ trọng số này
+giữ top-1 ổn định ~51,8%. Giá trị quân tốt (thiếu hậu ±0,6, thiếu xe ±0,5).
+`brain.html` đã xuất + parity (lượng tử int16 theo kênh, lệch value <0,001).
+Chi tiết ở mục 17.
 
 ---
 
@@ -545,10 +548,16 @@ cũng được cập nhật.
 | Chỉ số | Từ đầu | Sau huấn luyện |
 |--------|--------|----------------|
 | top-1 (Tribui27 36k vị trí) | 6,2% | **92,0%** (20 epoch) |
-| top-1 (data gộp 162k vị trí) | 34,6% | **51,2%** (5 epoch, đang dạy tiếp) |
-| top-3 (data gộp) | 51,2% | **75,5%** |
-| Value đúng dấu | 35,8% | 46,0% (trên data nhiễu) |
+| top-1 (data gộp 301k vị trí, eval 8k) | 34,6% | **52,7%** (boost masked-CE, 4 epoch) |
+| top-3 (data gộp) | 51,2% | **76,0%** |
+| top-5 (data gộp) | — | **84,4%** |
+| Value đúng dấu / MAE | 35,8% / 0,60 | **81,1% / 0,430** |
 | Fit quân lực (corr / MAE) | 0,375 / 0,60 | **0,80 / 0,32** |
+
+Lưu ý: eval slice (8000 vị trí đầu Tribui27) nằm trong dữ liệu boost nên
+52,7% là số in-sample một phần; RL sau boost giữ ổn định ~51,8% (3 vòng,
+CE chỉ trên nước hợp lệ ở cả RL/anchor/teacher; value_loss_weight 0,25).
+`brain.html` đang gói bộ trọng số boost 52,7% (value quantize theo kênh).
 
 ### Value head biết giá trị quân (diag_material)
 
@@ -566,7 +575,7 @@ cũng được cập nhật.
 |----|-----|--------|---------|
 | Tribui27 | 628 | 35.997 | ván thật của Tribui27, Elo ~700 |
 | peer | 2.146 | 126.363 | pool đối thủ cùng trình độ (Elo 484–683, 2026) |
-| **Gộp** | **2.774** | **162.358** (148k duy nhất) | đang train |
+| Gộp | 2.774+ | **301.207** | tribui27 + peer + gm_endgames |
 | Quân lực tổng hợp | — | 24.000–32.000 | tự sinh từ FEN trong dataset |
 
 ### Kế hoạch còn lại
