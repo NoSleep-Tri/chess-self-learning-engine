@@ -242,6 +242,7 @@ def train(model, samples, config, epochs, lr, batch_size,
         params = list(model.parameters())
     opt = torch.optim.Adam(params, lr=lr, weight_decay=config.weight_decay)
     scale = float(getattr(config, "value_label_scale", 1.0))
+    vw = float(getattr(config, "value_loss_weight", 1.0))
     idx = list(range(len(samples)))
     stats = {"policy_loss": 0.0, "value_loss": 0.0, "steps": 0}
     for ep in range(epochs):
@@ -270,7 +271,7 @@ def train(model, samples, config, epochs, lr, batch_size,
             logits = logits.masked_fill(~mask, -1e9)
             lp = -(target_p * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
             lv = ((value.view(-1) - target_v) ** 2).mean()
-            loss = lp + lv
+            loss = lp + vw * lv
             opt.zero_grad()
             loss.backward()
             opt.step()

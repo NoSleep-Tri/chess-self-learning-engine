@@ -134,6 +134,7 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
     think_steps = max(1, int(getattr(config, "think_steps", 1)))
     think_prob = float(getattr(config, "think_prob", 0.0))
     reply_w = float(getattr(config, "reply_loss_weight", 0.0))
+    value_w = float(getattr(config, "value_loss_weight", 1.0))
 
     for _ in range(config.epochs_per_iteration):
         indices = list(range(len(data)))
@@ -179,7 +180,8 @@ def train_epochs(model, optimizer, buffer: ReplayBuffer, config, iteration: int)
                 loss_reply = F.cross_entropy(reply[mask], target_r[mask])
             else:
                 loss_reply = torch.zeros((), device=device)
-            loss = loss_policy + loss_value + reply_w * loss_reply
+            loss = (loss_policy + value_w * loss_value
+                    + reply_w * loss_reply)
 
             optimizer.zero_grad()
             loss.backward()

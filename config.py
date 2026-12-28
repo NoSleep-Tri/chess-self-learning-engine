@@ -92,6 +92,8 @@ class Config:
     value_label_scale: float = 0.9  # làm mềm nhãn value: ±1 -> ±0.9 (tính lúc tính loss,
                                     # áp cho cả buffer cũ). Tanh với nhãn ±1 bị đẩy bão
                                     # hoà -> mạng "lúc nào cũng chấm mình thắng".
+    value_loss_weight: float = 1.0  # trọng số value loss trong policy+value (boost dùng 0.25
+                                    # để gradient value không kéo lệch feature policy)
 
     # ---- Thầy Stockfish (imitation learning) ------------------------------
     # "Học phải có thầy": mỗi teacher_every iteration, Stockfish phân tích

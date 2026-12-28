@@ -181,7 +181,8 @@ def check_probes(vals: list) -> tuple:
 # Fit dùng chung 1 optimizer (giữ trạng thái Adam), tự đảo requires_grad
 # ---------------------------------------------------------------------------
 def fit(model, opt, config, samples, epochs, lr, batch_size,
-        value_only: bool = False, tag: str = "") -> dict:
+        value_only: bool = False, tag: str = "",
+        value_weight: float | None = None) -> dict:
     if value_only:
         # Đóng băng trunk + policy: BN phải eval mode nếu không running
         # stats của trunk vẫn bị cập nhật -> drift feature.
@@ -201,6 +202,8 @@ def fit(model, opt, config, samples, epochs, lr, batch_size,
         g["lr"] = lr
     # Làm mềm nhãn value như train_dataset/train_epochs (±1 -> ±0.9)
     scale = float(getattr(config, "value_label_scale", 1.0))
+    vw = (float(getattr(config, "value_loss_weight", 1.0))
+          if value_weight is None else float(value_weight))
     think_steps = max(1, int(getattr(config, "think_steps", 1)))
     think_prob = float(getattr(config, "think_prob", 0.0))
     device = next(model.parameters()).device
@@ -283,7 +286,7 @@ def fit(model, opt, config, samples, epochs, lr, batch_size,
                 ce = F.cross_entropy(logits, tgt[sel].clamp(min=0),
                                      reduction="none")
                 lp_t = (ce * tgt_mask[sel]).sum() / sel.numel()
-                lv_t = ((value.view(-1) - target_v_all[sel]) ** 2).mean()
+                lv_t = vw * ((value.view(-1) - target_v_all[sel]) ** 2).mean()
             opt.zero_grad()
             (lp_t + lv_t).backward()
             opt.step()
@@ -520,7 +523,7 @@ def main() -> None:
             # 4) LIỀU quân lực (nhãn policy=0 -> gradient policy = 0)
             dose, mat_ptr = rotate(mat_pool, mat_ptr, args.material_dose)
             st_m = fit(model, optimizer, config, dose, 1, lr,
-                       config.batch_size, tag="dose")
+                       config.batch_size, tag="dose", value_weight=1.0)
             log(f"  dose: {len(dose)} vi tri | {st_m}", config.log_file)
 
             # 5) refresh lớn định kỳ
