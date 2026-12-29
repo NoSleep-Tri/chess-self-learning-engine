@@ -45,7 +45,28 @@ public final class Chess {
             {0, 1}, {0, -1}, {1, 0}, {-1, 0},
             {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
     };
+    private static final int[][] ROOK_DIRS = {
+            {0, 1}, {0, -1}, {1, 0}, {-1, 0}
+    };
+    private static final int[][] BISHOP_DIRS = {
+            {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+    };
     private static final char[] UNDER_PROMO = {'r', 'b', 'n'};
+    private static final char[] PROMO_CHARS = {'q', 'r', 'b', 'n'};
+    private static final int[] PIECE_IDX = new int[128];
+    static {
+        java.util.Arrays.fill(PIECE_IDX, -1);
+        PIECE_IDX['P'] = 0; PIECE_IDX['p'] = 0;
+        PIECE_IDX['N'] = 1; PIECE_IDX['n'] = 1;
+        PIECE_IDX['B'] = 2; PIECE_IDX['b'] = 2;
+        PIECE_IDX['R'] = 3; PIECE_IDX['r'] = 3;
+        PIECE_IDX['Q'] = 4; PIECE_IDX['q'] = 4;
+        PIECE_IDX['K'] = 5; PIECE_IDX['k'] = 5;
+    }
+
+    private static char upper(char c) {
+        return (c >= 'a' && c <= 'z') ? (char) (c - 32) : c;
+    }
 
     public char[] b;
     public boolean white; // bên đang đi
@@ -170,9 +191,9 @@ public final class Chess {
             int nf = f + d[0], nr = r + d[1];
             if (inB(nf, nr) && bd[nr * 8 + nf] == king) return true;
         }
-        if (slideAttack(bd, f, r, new int[][]{{0, 1}, {0, -1}, {1, 0}, {-1, 0}},
+        if (slideAttack(bd, f, r, ROOK_DIRS,
                 byWhite ? 'R' : 'r', byWhite ? 'Q' : 'q')) return true;
-        if (slideAttack(bd, f, r, new int[][]{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}},
+        if (slideAttack(bd, f, r, BISHOP_DIRS,
                 byWhite ? 'B' : 'b', byWhite ? 'Q' : 'q')) return true;
         return false;
     }
@@ -207,7 +228,7 @@ public final class Chess {
             boolean own = isWhitePiece(p) == w;
             if (!own) continue;
             int f = sq & 7, r = sq >> 3;
-            char t = Character.toUpperCase(p);
+            char t = upper(p);
             if (t == 'P') {
                 int dir = w ? 1 : -1;
                 int startRank = w ? 1 : 6;
@@ -215,7 +236,7 @@ public final class Chess {
                 int one = sq + dir * 8;
                 if (one >= 0 && one < 64 && b[one] == '.') {
                     if (rankOf(one) == promoRank) {
-                        for (char pr : new char[]{'q', 'r', 'b', 'n'}) moves.add(new Move(sq, one, pr, false, false, (char) 0));
+                        for (char pr : PROMO_CHARS) moves.add(new Move(sq, one, pr, false, false, (char) 0));
                     } else {
                         moves.add(new Move(sq, one, (char) 0, false, false, (char) 0));
                     }
@@ -231,7 +252,7 @@ public final class Chess {
                     boolean enemy = q != '.' && isWhitePiece(q) != w;
                     if (enemy) {
                         if (rankOf(to) == promoRank) {
-                            for (char pr : new char[]{'q', 'r', 'b', 'n'}) moves.add(new Move(sq, to, pr, false, false, (char) 0));
+                            for (char pr : PROMO_CHARS) moves.add(new Move(sq, to, pr, false, false, (char) 0));
                         } else {
                             moves.add(new Move(sq, to, (char) 0, false, false, (char) 0));
                         }
@@ -271,8 +292,8 @@ public final class Chess {
                 }
             } else {
                 int[][] dirs;
-                if (t == 'B') dirs = new int[][]{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
-                else if (t == 'R') dirs = new int[][]{{0, 1}, {0, -1}, {1, 0}, {-1, 0}};
+                if (t == 'B') dirs = BISHOP_DIRS;
+                else if (t == 'R') dirs = ROOK_DIRS;
                 else dirs = KING_D;
                 for (int[] d : dirs) {
                     int nf = f + d[0], nr = r + d[1];
@@ -303,7 +324,7 @@ public final class Chess {
             bd[csq] = '.';
         }
         bd[m.from] = '.';
-        bd[m.to] = m.promo != 0 ? (w ? Character.toUpperCase(m.promo) : m.promo) : moving;
+        bd[m.to] = m.promo != 0 ? (w ? upper(m.promo) : m.promo) : moving;
         if (m.castle != 0) {
             int home = w ? 0 : 56;
             if (m.castle == 'K') { bd[home + 5] = bd[home + 7]; bd[home + 7] = '.'; }
@@ -330,12 +351,49 @@ public final class Chess {
     }
 
     public List<Move> legalMoves() {
-        List<Move> out = new ArrayList<>(48);
+        List<Move> pseudo = genPseudo();
+        List<Move> out = new ArrayList<>(pseudo.size());
+        if (pseudo.isEmpty()) return out;
         boolean w = white;
-        for (Move m : genPseudo()) {
-            Chess after = applyMove(this, m);
-            int ksq = findKing(after.b, w);
-            if (ksq >= 0 && !isAttacked(after.b, ksq, !w)) out.add(m);
+        char[] scratch = new char[64];
+        System.arraycopy(b, 0, scratch, 0, 64);
+        int kingSq = findKing(scratch, w);
+        char kingCh = w ? 'K' : 'k';
+        for (Move m : pseudo) {
+            char moving = scratch[m.from];
+            int capSq = m.to;
+            char captured;
+            if (m.epCapture) {
+                capSq = m.to + (w ? -8 : 8);
+                captured = scratch[capSq];
+                scratch[capSq] = '.';
+            } else {
+                captured = scratch[m.to];
+            }
+            scratch[m.from] = '.';
+            scratch[m.to] = m.promo != 0 ? (w ? upper(m.promo) : m.promo) : moving;
+            int rookFrom = -1, rookTo = -1;
+            if (m.castle != 0) {
+                int home = w ? 0 : 56;
+                if (m.castle == 'K') { rookFrom = home + 7; rookTo = home + 5; }
+                else { rookFrom = home; rookTo = home + 3; }
+                scratch[rookTo] = scratch[rookFrom];
+                scratch[rookFrom] = '.';
+            }
+            int k2 = (moving == kingCh) ? m.to : kingSq;
+            boolean ok = k2 >= 0 && !isAttacked(scratch, k2, !w);
+            if (rookFrom >= 0) {
+                scratch[rookFrom] = scratch[rookTo];
+                scratch[rookTo] = '.';
+            }
+            scratch[m.from] = moving;
+            if (m.epCapture) {
+                scratch[m.to] = '.';
+                scratch[capSq] = captured;
+            } else {
+                scratch[m.to] = captured;
+            }
+            if (ok) out.add(m);
         }
         return out;
     }
@@ -348,7 +406,7 @@ public final class Chess {
             char p = b[i];
             if (p == '.' || p == 'K' || p == 'k') continue;
             count++;
-            char t = Character.toUpperCase(p);
+            char t = upper(p);
             if (t == 'B') {
                 bishopColorMask |= 1 << (((i & 7) + (i >> 3)) & 1);
             } else {
@@ -360,7 +418,7 @@ public final class Chess {
             for (int i = 0; i < 64; i++) {
                 char p = b[i];
                 if (p != '.' && p != 'K' && p != 'k') {
-                    char t = Character.toUpperCase(p);
+                    char t = upper(p);
                     return t == 'B' || t == 'N';
                 }
             }
@@ -406,36 +464,41 @@ public final class Chess {
     }
 
     // ---------------- Input planes (20 x 8 x 8, góc nhìn bên đang đi) ----------------
-    public float[] encodePlanes() {
+    public void encodePlanesInto(float[] planes, int off) {
         final int PLANES = 20;
-        float[] planes = new float[PLANES * 64];
+        java.util.Arrays.fill(planes, off, off + PLANES * 64, 0f);
         boolean ownWhite = white;
-        String order = "PNBRQK";
         for (int sq = 0; sq < 64; sq++) {
             char p = b[sq];
             if (p == '.') continue;
             boolean mine = isWhitePiece(p) == ownWhite;
-            int idx = order.indexOf(Character.toUpperCase(p));
-            planes[(mine ? idx : 6 + idx) * 64 + sq] = 1f;
+            int idx = PIECE_IDX[p];
+            planes[off + ((mine ? idx : 6 + idx) * 64) + sq] = 1f;
         }
         float side = ownWhite ? 1f : 0f;
         float halfV = Math.min(half / 100f, 1f);
-        for (int i = 0; i < 64; i++) {
-            planes[12 * 64 + i] = side;
-            planes[13 * 64 + i] = halfV;
-        }
         float cK = (castle & 1) != 0 ? 1f : 0f;
         float cQ = (castle & 2) != 0 ? 1f : 0f;
         float ck = (castle & 4) != 0 ? 1f : 0f;
         float cq = (castle & 8) != 0 ? 1f : 0f;
+        int p12 = off + 12 * 64, p13 = off + 13 * 64, p14 = off + 14 * 64;
+        int p15 = off + 15 * 64, p16 = off + 16 * 64, p17 = off + 17 * 64;
+        int p19 = off + 19 * 64;
         for (int i = 0; i < 64; i++) {
-            planes[14 * 64 + i] = cK;
-            planes[15 * 64 + i] = cQ;
-            planes[16 * 64 + i] = ck;
-            planes[17 * 64 + i] = cq;
-            planes[19 * 64 + i] = side;
+            planes[p12 + i] = side;
+            planes[p13 + i] = halfV;
+            planes[p14 + i] = cK;
+            planes[p15 + i] = cQ;
+            planes[p16 + i] = ck;
+            planes[p17 + i] = cq;
+            planes[p19 + i] = side;
         }
-        if (ep >= 0 && ep < 64) planes[18 * 64 + ep] = 1f;
+        if (ep >= 0 && ep < 64) planes[off + 18 * 64 + ep] = 1f;
+    }
+
+    public float[] encodePlanes() {
+        float[] planes = new float[20 * 64];
+        encodePlanesInto(planes, 0);
         return planes;
     }
 

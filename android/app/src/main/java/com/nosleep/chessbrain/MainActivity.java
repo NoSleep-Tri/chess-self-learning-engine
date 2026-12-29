@@ -30,8 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MainActivity extends Activity {
 
     private static final String[] MODES = {
-            "Policy (nhanh)", "MCTS 16", "MCTS 64", "MCTS 128", "MCTS 256",
-            "MCTS 512", "MCTS 1 giây", "MCTS 2 giây", "MCTS 5 giây"
+            "Policy (nhanh)", "MCTS 8", "MCTS 16", "MCTS 32", "MCTS 64",
+            "MCTS 128", "MCTS 256", "MCTS 512", "MCTS 1 giây", "MCTS 2 giây", "MCTS 5 giây"
     };
     private static final String[] COLORS = {"Cầm Trắng", "Cầm Đen"};
 
@@ -128,7 +128,7 @@ public final class MainActivity extends Activity {
                 android.R.layout.simple_spinner_item, MODES);
         ma.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         modeSpinner.setAdapter(ma);
-        modeSpinner.setSelection(3); // MCTS 128
+        modeSpinner.setSelection(3); // MCTS 32 (batch 8) — nhanh, mặc định
         row1.addView(modeSpinner, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -208,7 +208,8 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override public void run() {
                             engine = e;
-                            modelInfo.setText("Chess Brain • ONNX Runtime • 20 planes • 1.591.499 tham số");
+                            modelInfo.setText("Chess Brain • " + e.provider()
+                                    + " • batch 8 • 20 planes • 1.591.499 tham số");
                             render();
                             scheduleEval();
                             List<Chess.Move> legal = state.legalMoves();
@@ -394,7 +395,13 @@ public final class MainActivity extends Activity {
             return sb.toString();
         }
         Mcts.Node root = res.root;
-        if (root != null && res.bestMove != null) {
+        if (root == null) {
+            sb.append("Chỉ có 1 nước hợp lệ — đi ngay (không cần MCTS).\n");
+            float whiteV = snapshot.white ? res.rootValue : -res.rootValue;
+            sb.append(evalText(whiteV, snapshot)).append('\n');
+            return sb.toString();
+        }
+        if (res.bestMove != null) {
             int bestN = 0;
             for (Mcts.Node ch : root.children) {
                 if (ch.move.uci().equals(res.bestMove.uci())) { bestN = ch.N; break; }
@@ -416,8 +423,10 @@ public final class MainActivity extends Activity {
             }
             String pv = Mcts.pv(root, 6);
             if (pv.length() > 0) sb.append("Đường đi dự kiến (PV): ").append(pv).append('\n');
-            sb.append(String.format(Locale.US, "Số lượt eval mạng: %d • %.1f ms/lượt\n",
-                    res.evals, res.evals > 0 ? elapsedMs / (double) res.evals : 0.0));
+            sb.append(String.format(Locale.US,
+                    "Mạng: %d lượt gọi cho %d thế cờ (batch %d) • %.1f ms/lượt gọi\n",
+                    res.evals, res.evalPositions, res.batchSize,
+                    res.evals > 0 ? elapsedMs / (double) res.evals : 0.0));
         }
         float whiteV = snapshot.white ? res.rootValue : -res.rootValue;
         sb.append(evalText(whiteV, snapshot)).append('\n');
