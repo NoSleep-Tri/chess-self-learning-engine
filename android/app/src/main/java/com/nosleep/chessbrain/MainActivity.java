@@ -129,7 +129,7 @@ public final class MainActivity extends Activity {
                 android.R.layout.simple_spinner_item, MODES);
         ma.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         modeSpinner.setAdapter(ma);
-        modeSpinner.setSelection(3); // MCTS 32 (batch 8) — nhanh, mặc định
+        modeSpinner.setSelection(6); // MCTS 256 (batch 8) — đủ sâu cho model nhỏ, vẫn nhanh
         row1.addView(modeSpinner, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -483,7 +483,7 @@ public final class MainActivity extends Activity {
                             sims = 1000000;
                         } else {
                             int s = parseLeadingInt(mode);
-                            sims = s > 0 ? s : 128;
+                            sims = s > 0 ? s : 256;
                             timeMs = 0;
                         }
                         res = Mcts.search(snapshot, engine, sims, timeMs, cancel,

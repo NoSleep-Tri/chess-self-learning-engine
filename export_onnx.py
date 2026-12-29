@@ -2,7 +2,7 @@
 
 Cach dung:
     python export_onnx.py
-    python export_onnx.py --checkpoint checkpoints/top3_best.pt --config-from checkpoints/boost_full.pt --output android/app/src/main/assets/model.onnx
+    python export_onnx.py --checkpoint checkpoints/sf_distill_best.pt --config-from checkpoints/boost_full.pt --output android/app/src/main/assets/model.onnx
 
 Input:  "input"  float32 [B, planes, 8, 8] (planes=20 voi extended_state)
 Output: "logits" float32 [B, 4672]
@@ -62,7 +62,7 @@ class OnnxNet(nn.Module):
 def main() -> None:
     root = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--checkpoint", default=os.path.join(root, "checkpoints", "top3_best.pt"))
+    ap.add_argument("--checkpoint", default=os.path.join(root, "checkpoints", "sf_distill_best.pt"))
     ap.add_argument("--config-from", default=os.path.join(root, "checkpoints", "boost_full.pt"))
     ap.add_argument("--output", default=os.path.join(root, "android", "app", "src", "main", "assets", "model.onnx"))
     ap.add_argument("--batches", default="1,8", help="cac batch tinh can export, vd 1,8")

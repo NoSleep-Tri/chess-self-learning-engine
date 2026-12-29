@@ -92,14 +92,14 @@ def pack_linear(lin: torch.nn.Module) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Gói checkpoint thành brain.html")
     ap.add_argument("--checkpoint", default=None,
-                    help="mặc định: checkpoints/best.pt, không có thì latest.pt")
+                    help="mặc định: sf_distill_best.pt, best.pt, latest.pt")
     ap.add_argument("--template", default=str(SCRIPT_DIR / "brain_template.html"))
     ap.add_argument("--output", default=str(SCRIPT_DIR / "brain.html"))
     args = ap.parse_args()
 
     ckpt_path = args.checkpoint
     if ckpt_path is None:
-        for cand in ("checkpoints/best.pt", "checkpoints/latest.pt"):
+        for cand in ("checkpoints/sf_distill_best.pt", "checkpoints/best.pt", "checkpoints/latest.pt"):
             if (SCRIPT_DIR / cand).exists():
                 ckpt_path = str(SCRIPT_DIR / cand)
                 break

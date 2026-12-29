@@ -12,12 +12,13 @@ Engine cờ vua phát triển theo **3 giai đoạn**, đều chạy được tr
 > thắng/thua), không phải nguồn tri thức cờ vua. Tri thức đến từ dữ liệu ván
 > thật (giai đoạn 1–2) và từ tự chơi + thầy (giai đoạn 3).
 
-**Trạng thái (28/12/2026):** top-1 **52,7%** (top-3 76,0% / top-5 84,4%,
-value đúng dấu 81,1%, MAE 0,430) trên 301k vị trí data gộp bằng boost có
-giám sát với CE **chỉ trên nước hợp lệ**; vòng RL tiếp tục từ trọng số này
-giữ top-1 ổn định ~51,8%. Giá trị quân tốt (thiếu hậu ±0,6, thiếu xe ±0,5).
-`brain.html` đã xuất + parity (lượng tử int16 theo kênh, lệch value <0,001).
-Chi tiết ở mục 17.
+**Trạng thái (29/12/2026):** model **chưng cất từ Stockfish** (100k vị trí,
+depth 8, multi-PV 4, 64 kênh × 5 block, 1.591.499 tham số): top-3 **51,5%** /
+top-1 29,2% / top-5 63,1% khớp nước tốt nhất của Stockfish trên 5k vị trí giữ
+lại, value đúng dấu 83,5%, MAE 0,297 (base 0,581). Đấu thử: thắng bot quân lực
+**8–0**, thắng Stockfish skill 0 depth 1 **5–2–1** ở 256 sims (69%; bản cũ chỉ
+25%) và 1–2–1 trước depth 2. `brain.html`, ONNX Android và `brain_latest.npz`
+đã xuất + parity (value lệch <0,001, top-3 trùng). Chi tiết ở mục 17.
 
 ---
 
@@ -73,6 +74,8 @@ Chi tiết ở mục 17.
 | `trainer.py` | Replay buffer, training step, save/load checkpoint |
 | `train.py` | Vòng lặp học tăng cường: self-play → (thầy) → train → checkpoint |
 | `train_dataset.py` | **Học giám sát** từ JSONL + vị trí quân lực tổng hợp (giai đoạn 1–2) |
+| `gen_sf_labels.py` | Sinh nhãn **chưng cất Stockfish** multi-PV (top nước + xác suất mềm + value) |
+| `distill_sf.py` | Huấn luyện mạng từ nhãn Stockfish (soft-CE + hard-CE + MSE) |
 | `teacher.py` | **Thầy Stockfish**: chấm vị trí self-policy → nhãn π*, v* |
 | `diag_material.py` | **Chẩn đoán**: value head có biết giá trị quân? policy có biết ăn quân treo? |
 | `measure_value.py` | Chẩn đoán value head có bão hoà hay không |
@@ -554,10 +557,41 @@ cũng được cập nhật.
 | Value đúng dấu / MAE | 35,8% / 0,60 | **81,1% / 0,430** |
 | Fit quân lực (corr / MAE) | 0,375 / 0,60 | **0,80 / 0,32** |
 
-Lưu ý: eval slice (8000 vị trí đầu Tribui27) nằm trong dữ liệu boost nên
-52,7% là số in-sample một phần; RL sau boost giữ ổn định ~51,8% (3 vòng,
-CE chỉ trên nước hợp lệ ở cả RL/anchor/teacher; value_loss_weight 0,25).
-`brain.html` đang gói bộ trọng số boost 52,7% (value quantize theo kênh).
+Lưu ý: các số 52,7% / 76,0% / 81,1% ở bảng trên đo trên **data ván người yếu**
+(peer Elo ~645) nên không so sánh trực tiếp với số dưới đây. Chính vì học từ
+nước đi người yếu mà model cũ chỉ hoà/thua bot quân lực và thua Stockfish
+skill 0 depth 1 (0,25 ở 256 sims) — xem mục chưng cất Stockfish.
+
+### Chưng cất Stockfish (29/12/2026)
+
+- **Nguyên nhân model cũ yếu:** policy học theo nước đi của đối thủ ~645 Elo,
+  value head yếu; khi đấu MCTS 256 sims chỉ thắng 1/4 ván Stockfish skill 0
+  depth 1 (0,25).
+- **Dữ liệu:** 100.000 vị trí dedup (25k tribui27 + 40k peer + 35k
+  gm_endgames), lọc hợp lệ/chưa kết thúc, gán nhãn Stockfish 19 depth 8,
+  multi-PV 4 (`gen_sf_labels.py`): xác suất mềm softmax(cp/50), value
+  tanh(cp/400), mate ±1. Tốc độ ~42 vị trí/giây (4 luồng), 0 bỏ qua.
+- **Huấn luyện** (`distill_sf.py`): khởi tạo từ `checkpoints/top3_best.pt`
+  (64 kênh × 5 block, 20 plane, 1.591.499 tham số); loss = soft-CE 0,7 +
+  hard-CE (top-1) 0,3 + MSE value 1,0; 15 epoch, batch 256, AdamW lr 3e-4
+  cosine → 1e-5, 4 luồng, chia 95k train / 5k eval. Best chọn theo
+  `(top-3, top-1, −MAE)` (epoch 3): **top-1 29,2% / top-3 51,5% / top-5
+  63,1% / value đúng dấu 83,5% / MAE 0,297**; epoch cuối MAE 0,275 nhưng
+  thua best 0–2 (2 max) khi đối đầu trực tiếp 256 sims nên giữ best.
+- **Sức mạnh (MCTS 256 sims, batch 16, tối đa 200 ply):**
+
+| Đối thủ | Bản cũ `top3_best` | Bản chưng cất `sf_distill_best` |
+|---------|---------------------|----------------------------------|
+| Bot quân lực + nhiễu (8 ván) | 0,50 (2 ván @32 sims) | **1,00 (8W 0D 0L)** |
+| Stockfish skill 0 depth 1 (8 ván) | 0,25 (1W 0D 3L) | **0,69 (5W 0D 2L 1max)** |
+| Stockfish skill 0 depth 2 (4 ván) | — | 0,38 (1W 1D 2L) |
+
+- **Parity:** ONNX B1/B8 vs PyTorch max |Δvalue| ≤ 1,1e-6, max |Δlogit| ≤
+  4,6e-5 (JVM test trên desktop + eval khớp). `brain.html` vs PyTorch trên 3
+  FEN chuẩn: value lệch 0,0002–0,0003 (< 0,001), top-3 trùng cả thứ tự.
+- `brain.html`, `android/.../model*.onnx`, `exports/brain_latest.npz` và
+  `exports/brain_latest.pt` đều đã cập nhật từ `checkpoints/sf_distill_best.pt`
+  (iteration 1116).
 
 ### Value head biết giá trị quân (diag_material)
 
@@ -580,11 +614,13 @@ CE chỉ trên nước hợp lệ ở cả RL/anchor/teacher; value_loss_weight 
 
 ### Kế hoạch còn lại
 
-1. Hoàn tất 10 epoch trên data gộp → số top-1 cuối.
-2. Xuất `brain.html` → parity → push.
-3. Tiếp tục học tăng cường (self-play + thầy) từ checkpoint mới, buffer sạch.
-4. Định kỳ: `diag_material.py` (quân lực còn không?) + `measure_value.py`
-   (value có bão hoà không?) → xuất bản mới.
+1. Tiếp tục vòng RL định kỳ (self-play + thầy Stockfish) từ
+   `checkpoints/sf_distill_best.pt`, buffer sạch; giữ guard: eval tụt là dừng
+   và khôi phục snapshot `sf_distill_best.pt`.
+2. Nếu còn thời gian: tăng dữ liệu chưng cất (depth 10–12, thêm 50k–100k vị trí)
+   hoặc thêm đầu ra policy đầy đủ 4672 nước thay vì chỉ top-4.
+3. Định kỳ: `diag_material.py` (quân lực còn không?) + `measure_value.py`
+   (value có bão hoà không?) → xuất bản mới (HTML + ONNX + parity + push).
 
 ---
 
@@ -633,8 +669,9 @@ thành, en passant.
 
 - Thư mục `android/`: app Java thuần (không WebView) dùng **ONNX Runtime** chạy
   `assets/model.onnx` (batch 1) + `assets/model_b8.onnx` (batch 8) — export từ
-  `checkpoints/top3_best.pt` bằng `export_onnx.py` (Conv+BN đã gộp, float32, ~3,8 MB/model),
-  luật cờ đầy đủ + MCTS native + giao diện bàn cờ.
+  `checkpoints/sf_distill_best.pt` (bản 1.3, 29/12/2026) bằng `export_onnx.py`
+  (Conv+BN đã gộp, float32, ~3,8 MB/model), luật cờ đầy đủ + MCTS native +
+  giao diện bàn cờ.
 - Tăng tốc (bản `7d59c04`):
   - **Batch 8 lá MCTS / 1 lần gọi mạng** (virtual loss): giảm mạnh số lần gọi ONNX.
   - **XNNPACK tự chọn lúc khởi động**: thử session XNNPACK, kiểm tra kết quả khớp CPU,
@@ -643,8 +680,10 @@ thành, en passant.
   - Sinh nước đi + kiểm tra hợp lệ tối ưu (make/unmake trên mảng scratch, không cấp phát
     Chess mới cho từng nước thử).
 - Chế độ AI: Policy (1 forward) · MCTS 8/16/32/64/128/256/512 · MCTS theo thời gian
-  (1/2/5 giây). Mặc định MCTS 32 (batch 8). Có chọn cầm Trắng/Đen, đi lại, phong cấp,
-  ghi log suy luận + PV + thông tin EP/batch.
+  (1/2/5 giây) · MCTS ∞. Bản 1.3 đổi mặc định sang **MCTS 256 (batch 8)** — model
+  nhỏ cần đủ sims mới phát huy (bench 256 sims thắng Stockfish skill 0 depth 1
+  5–2–1, còn 32 sims chỉ 0,25). Có chọn cầm Trắng/Đen, đi lại, phong cấp, ghi log
+  suy luận + PV + thông tin EP/batch.
 - **Chế độ Chess.com** (nút `Chess.com` trong app): WebView mở chess.com, script
   `assets/chess_com_monitor.js` đọc FEN từ bàn cờ (ưu tiên `board.game.getFEN()`, fallback DOM),
   gửi về Java qua cầu JavaScript có token, Engine/MCTS native phân tích rồi vẽ mũi tên
@@ -659,6 +698,8 @@ thành, en passant.
 - Build tự động bằng GitHub Actions (`.github/workflows/android.yml`): mỗi lần push
   thay đổi trong `android/` sẽ build APK và cập nhật release:
   https://github.com/NoSleep-Tri/chess-self-learning-engine/releases/tag/android-latest
-- Export lại model: `python export_onnx.py` (mặc định từ `checkpoints/top3_best.pt`,
-  lấy cấu hình từ `checkpoints/boost_full.pt`, xuất cả `model.onnx` B=1 và
-  `model_b8.onnx` B=8), sau đó commit `android/.../assets/model*.onnx`. Build release bằng `gradle assembleRelease`.
+- Export lại model: `python export_onnx.py` (mặc định từ
+  `checkpoints/sf_distill_best.pt`, lấy cấu hình từ `checkpoints/boost_full.pt`,
+  xuất cả `model.onnx` B=1 và `model_b8.onnx` B=8), sau đó commit
+  `android/.../assets/model*.onnx`. Build release bằng `gradle assembleRelease`.
+- Version: `versionCode 4` / `versionName "1.3"` (29/12/2026).
