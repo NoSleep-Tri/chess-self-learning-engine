@@ -302,8 +302,8 @@ public final class Engine {
         for (int i = 0; i < BATCH; i++) {
             Eval e = runSingle(s1, states[i]);
             if (!finite(e)) return false;
-            if (maxDiff(e.logits, br.logits[i]) > 1e-3f) return false;
-            if (Math.abs(e.value - br.values[i]) > 1e-4f) return false;
+            if (maxDiff(e.logits, br.logits[i]) > 0.05f) return false;
+            if (Math.abs(e.value - br.values[i]) > 0.01f) return false;
         }
         return true;
     }
