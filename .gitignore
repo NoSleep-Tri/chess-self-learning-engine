@@ -8,3 +8,9 @@ checkpoints/config.json
 .venv/
 stockfish/
 *.zip
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
