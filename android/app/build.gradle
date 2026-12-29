@@ -17,10 +17,19 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            storeFile file("../chessbrain.jks")
+            storePassword "chessbrain123"
+            keyAlias "chessbrain"
+            keyPassword "chessbrain123"
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.release
         }
     }
 

@@ -645,9 +645,12 @@ thành, en passant.
 - Chế độ AI: Policy (1 forward) · MCTS 8/16/32/64/128/256/512 · MCTS theo thời gian
   (1/2/5 giây). Mặc định MCTS 32 (batch 8). Có chọn cầm Trắng/Đen, đi lại, phong cấp,
   ghi log suy luận + PV + thông tin EP/batch.
+- APK được **ký cố định** bằng `android/chessbrain.jks` (keystore side-load, mật khẩu
+  `chessbrain123`/alias `chessbrain`) nên các bản sau cài đè lên bản trước không cần gỡ
+  (riêng bản debug cũ trước `a9a4b80` phải gỡ một lần).
 - Build tự động bằng GitHub Actions (`.github/workflows/android.yml`): mỗi lần push
   thay đổi trong `android/` sẽ build APK và cập nhật release:
   https://github.com/NoSleep-Tri/chess-self-learning-engine/releases/tag/android-latest
 - Export lại model: `python export_onnx.py` (mặc định từ `checkpoints/top3_best.pt`,
   lấy cấu hình từ `checkpoints/boost_full.pt`, xuất cả `model.onnx` B=1 và
-  `model_b8.onnx` B=8), sau đó commit `android/.../assets/model*.onnx`.
+  `model_b8.onnx` B=8), sau đó commit `android/.../assets/model*.onnx`. Build release bằng `gradle assembleRelease`.

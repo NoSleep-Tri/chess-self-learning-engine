@@ -38,21 +38,21 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build debug APK
+      - name: Build signed release APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ChessBrain-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: ChessBrain-android-apk
+          path: android/app/build/outputs/apk/release/*.apk
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk ChessBrain-android.apk
+          cp android/app/build/outputs/apk/release/app-release.apk ChessBrain-android.apk
           if gh release view android-latest >/dev/null 2>&1; then
             gh release upload android-latest ChessBrain-android.apk --clobber
           else
