@@ -632,12 +632,22 @@ thành, en passant.
 ## 18. App Android (native, nhanh hơn brain.html)
 
 - Thư mục `android/`: app Java thuần (không WebView) dùng **ONNX Runtime** chạy
-  `assets/model.onnx` (export từ checkpoint bằng `export_onnx.py`, Conv+BN đã gộp,
-  float32, ~3,8 MB) + luật cờ đầy đủ + MCTS native + giao diện bàn cờ.
-- Chế độ AI: Policy (1 lần forward) · MCTS 16/64/128/256/512 · MCTS theo thời gian
-  (1/2/5 giây). Có chọn cầm Trắng/Đen, đi lại, phong cấp, ghi log suy luận + PV.
+  `assets/model.onnx` (batch 1) + `assets/model_b8.onnx` (batch 8) — export từ
+  `checkpoints/top3_best.pt` bằng `export_onnx.py` (Conv+BN đã gộp, float32, ~3,8 MB/model),
+  luật cờ đầy đủ + MCTS native + giao diện bàn cờ.
+- Tăng tốc (bản `7d59c04`):
+  - **Batch 8 lá MCTS / 1 lần gọi mạng** (virtual loss): giảm mạnh số lần gọi ONNX.
+  - **XNNPACK tự chọn lúc khởi động**: thử session XNNPACK, kiểm tra kết quả khớp CPU,
+    benchmark batch 8; nếu nhanh hơn và đúng thì dùng, ngược lại fallback CPU.
+  - Model xuất **static batch** (1 và 8) tránh lỗi dynamic-M của Gemm trong XNNPACK.
+  - Sinh nước đi + kiểm tra hợp lệ tối ưu (make/unmake trên mảng scratch, không cấp phát
+    Chess mới cho từng nước thử).
+- Chế độ AI: Policy (1 forward) · MCTS 8/16/32/64/128/256/512 · MCTS theo thời gian
+  (1/2/5 giây). Mặc định MCTS 32 (batch 8). Có chọn cầm Trắng/Đen, đi lại, phong cấp,
+  ghi log suy luận + PV + thông tin EP/batch.
 - Build tự động bằng GitHub Actions (`.github/workflows/android.yml`): mỗi lần push
   thay đổi trong `android/` sẽ build APK và cập nhật release:
   https://github.com/NoSleep-Tri/chess-self-learning-engine/releases/tag/android-latest
 - Export lại model: `python export_onnx.py` (mặc định từ `checkpoints/top3_best.pt`,
-  lấy cấu hình từ `checkpoints/boost_full.pt`), sau đó commit `android/.../model.onnx`.
+  lấy cấu hình từ `checkpoints/boost_full.pt`, xuất cả `model.onnx` B=1 và
+  `model_b8.onnx` B=8), sau đó commit `android/.../assets/model*.onnx`.

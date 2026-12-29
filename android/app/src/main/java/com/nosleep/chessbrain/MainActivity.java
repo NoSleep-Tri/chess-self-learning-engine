@@ -440,7 +440,7 @@ public final class MainActivity extends Activity {
         final int token = ++aiToken;
         final Chess snapshot = state;
         Object sel = modeSpinner.getSelectedItem();
-        final String mode = sel == null ? "MCTS 128" : sel.toString();
+        final String mode = sel == null ? "MCTS 32" : sel.toString();
         final AtomicBoolean cancel = new AtomicBoolean(false);
         activeCancel = cancel;
         final long t0 = System.currentTimeMillis();
