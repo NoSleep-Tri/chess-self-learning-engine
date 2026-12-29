@@ -645,6 +645,12 @@ thành, en passant.
 - Chế độ AI: Policy (1 forward) · MCTS 8/16/32/64/128/256/512 · MCTS theo thời gian
   (1/2/5 giây). Mặc định MCTS 32 (batch 8). Có chọn cầm Trắng/Đen, đi lại, phong cấp,
   ghi log suy luận + PV + thông tin EP/batch.
+- **Chế độ Chess.com** (nút `Chess.com` trong app): WebView mở chess.com, script
+  `assets/chess_com_monitor.js` đọc FEN từ bàn cờ (ưu tiên `board.game.getFEN()`, fallback DOM),
+  gửi về Java qua cầu JavaScript có token, Engine/MCTS native phân tích rồi vẽ mũi tên
+  3 nước tốt nhất + eval + top nước ngay trên bàn cờ. Có nút bật/tắt gợi ý và chọn
+  Policy/MCTS 16–256. Không tự động đi quân. Đây là app đồng hành dùng WebView, không sửa
+  APK chính thức của chess.com.
 - APK được **ký cố định** bằng `android/chessbrain.jks` (keystore side-load, mật khẩu
   `chessbrain123`/alias `chessbrain`) nên các bản sau cài đè lên bản trước không cần gỡ
   (riêng bản debug cũ trước `a9a4b80` phải gỡ một lần).

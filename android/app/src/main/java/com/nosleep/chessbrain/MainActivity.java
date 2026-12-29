@@ -2,6 +2,7 @@ package com.nosleep.chessbrain;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
@@ -169,6 +170,16 @@ public final class MainActivity extends Activity {
         row2.addView(undoBtn, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        Button chessComBtn = new Button(this);
+        chessComBtn.setText("Chess.com");
+        chessComBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, ChessComActivity.class));
+            }
+        });
+        row2.addView(chessComBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
         movesView = new TextView(this);
         movesView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         movesView.setTextColor(0xFFC8C8D2);
@@ -204,7 +215,7 @@ public final class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    final Engine e = new Engine(getApplicationContext());
+                    final Engine e = Brain.get(getApplicationContext());
                     main.post(new Runnable() {
                         @Override public void run() {
                             engine = e;
@@ -580,8 +591,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         cancelAi();
-        if (engine != null) engine.close();
-        engine = null;
+        engine = null; // Engine dùng chung trong Brain, không đóng ở đây
         aiExec.shutdownNow();
         evalExec.shutdownNow();
         super.onDestroy();
