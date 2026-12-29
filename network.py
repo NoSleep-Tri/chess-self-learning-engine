@@ -12,12 +12,71 @@ import torch.nn.functional as F
 from chess_game import POLICY_SIZE, planes_count
 
 
+def _ternary_dims(w: torch.Tensor):
+    return (1, 2, 3) if w.dim() == 4 else (1,)
+
+
+def ternary_dequant(w: torch.Tensor) -> torch.Tensor:
+    """Latent weight -> ternary {-1,0,+1} * absmean(per output channel)."""
+    scale = w.detach().abs().mean(dim=_ternary_dims(w), keepdim=True).clamp_min(1e-8)
+    q = torch.clamp(torch.round(w.detach() / scale), -1.0, 1.0)
+    return q * scale
+
+
+def ternary_ste(w: torch.Tensor) -> torch.Tensor:
+    """Ternary forward, straight-through gradient to latent weight."""
+    scale = w.abs().mean(dim=_ternary_dims(w), keepdim=True).clamp_min(1e-8)
+    q = torch.clamp(torch.round(w / scale), -1.0, 1.0)
+    wq = q * scale
+    return w + (wq - w).detach()
+
+
+class TernaryConv2d(nn.Conv2d):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._wq_cache = None
+        self._wq_ver = -1
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            w = ternary_ste(self.weight)
+        else:
+            ver = self.weight._version
+            if self._wq_cache is None or self._wq_ver != ver:
+                with torch.no_grad():
+                    self._wq_cache = ternary_dequant(self.weight)
+                self._wq_ver = ver
+            w = self._wq_cache
+        return F.conv2d(x, w, self.bias, self.stride, self.padding,
+                        self.dilation, self.groups)
+
+
+class TernaryLinear(nn.Linear):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._wq_cache = None
+        self._wq_ver = -1
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            w = ternary_ste(self.weight)
+        else:
+            ver = self.weight._version
+            if self._wq_cache is None or self._wq_ver != ver:
+                with torch.no_grad():
+                    self._wq_cache = ternary_dequant(self.weight)
+                self._wq_ver = ver
+            w = self._wq_cache
+        return F.linear(x, w, self.bias)
+
+
 class ResidualBlock(nn.Module):
-    def __init__(self, channels: int):
+    def __init__(self, channels: int, bitnet: bool = False):
         super().__init__()
-        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
+        Conv = TernaryConv2d if bitnet else nn.Conv2d
+        self.conv1 = Conv(channels, channels, 3, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(channels)
-        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
+        self.conv2 = Conv(channels, channels, 3, padding=1, bias=False)
         self.bn2 = nn.BatchNorm2d(channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -25,7 +84,6 @@ class ResidualBlock(nn.Module):
         out = F.relu(self.bn1(self.conv1(x)))
         out = self.bn2(self.conv2(out))
         return F.relu(out + residual)
-
 
 def _fold_conv_bn(W, gamma, beta, mean, var, eps, bias=None):
     """Gộp BatchNorm (eval) vào Conv: W' = W * s, b' = beta + (b - mean) * s."""
@@ -40,21 +98,24 @@ def _fold_conv_bn(W, gamma, beta, mean, var, eps, bias=None):
 class FoldedNet(nn.Module):
     """Bản inference đã gộp BN vào Conv (chỉ math tương đương khi eval).
 
-    Dùng cho predict_batch (MCTS/self-play): bỏ ~5 BatchNorm + Python module
-    dispatch mỗi lượt forward; TorchScript trace (+ freeze) giảm overhead
-    Python/aten ~25-35% so với eager + channels_last.
+    Hỗ trợ cả model thường và BitNet (ternary weights được dequant trước khi gộp
+    BN; BN là phép biến đổi tuyến tính theo kênh nên gộp vẫn chính xác).
     """
 
     def __init__(self, model: "ChessNet"):
         super().__init__()
         sd = model.state_dict()
+        self.bitnet = bool(getattr(model, "bitnet", False))
+
+        def qw(w):
+            t = ternary_dequant(w) if self.bitnet else w
+            return t.detach()
 
         def reg(name, t):
             self.register_buffer(name, t)
 
-        # input conv
         W, b = _fold_conv_bn(
-            sd["input_conv.0.weight"], sd["input_conv.1.weight"],
+            qw(sd["input_conv.0.weight"]), sd["input_conv.1.weight"],
             sd["input_conv.1.bias"], sd["input_conv.1.running_mean"],
             sd["input_conv.1.running_var"], float(model.input_conv[1].eps))
         reg("in_w", W); reg("in_b", b)
@@ -66,25 +127,31 @@ class FoldedNet(nn.Module):
             for j, (convs, bns) in enumerate(((blk.conv1, blk.bn1),
                                               (blk.conv2, blk.bn2)), 1):
                 W, b = _fold_conv_bn(
-                    sd[p + f"conv{j}.weight"], sd[p + f"bn{j}.weight"],
+                    qw(sd[p + f"conv{j}.weight"]), sd[p + f"bn{j}.weight"],
                     sd[p + f"bn{j}.bias"], sd[p + f"bn{j}.running_mean"],
                     sd[p + f"bn{j}.running_var"], float(bns.eps))
                 reg(f"b{i}_c{j}_w", W); reg(f"b{i}_c{j}_b", b)
+
+        self.pol_hidden = int(getattr(model, "policy_hidden", 0))
         W, b = _fold_conv_bn(
-            sd["policy_head.0.weight"], sd["policy_head.1.weight"],
+            qw(sd["policy_head.0.weight"]), sd["policy_head.1.weight"],
             sd["policy_head.1.bias"], sd["policy_head.1.running_mean"],
             sd["policy_head.1.running_var"], float(model.policy_head[1].eps))
         reg("pol_c_w", W); reg("pol_c_b", b)
-        reg("pol_w", sd["policy_head.4.weight"].contiguous())
+        reg("pol_w", qw(sd["policy_head.4.weight"]).contiguous())
         reg("pol_b", sd["policy_head.4.bias"].contiguous())
+        if self.pol_hidden > 0:
+            reg("pol_w2", qw(sd["policy_head.6.weight"]).contiguous())
+            reg("pol_b2", sd["policy_head.6.bias"].contiguous())
+
         W, b = _fold_conv_bn(
-            sd["value_head.0.weight"], sd["value_head.1.weight"],
+            qw(sd["value_head.0.weight"]), sd["value_head.1.weight"],
             sd["value_head.1.bias"], sd["value_head.1.running_mean"],
             sd["value_head.1.running_var"], float(model.value_head[1].eps))
         reg("val_c_w", W); reg("val_c_b", b)
-        reg("val_w1", sd["value_head.4.weight"].contiguous())
+        reg("val_w1", qw(sd["value_head.4.weight"]).contiguous())
         reg("val_b1", sd["value_head.4.bias"].contiguous())
-        reg("val_w2", sd["value_head.6.weight"].contiguous())
+        reg("val_w2", qw(sd["value_head.6.weight"]).contiguous())
         reg("val_b2", sd["value_head.6.bias"].contiguous())
 
     def forward(self, x: torch.Tensor):
@@ -98,6 +165,9 @@ class FoldedNet(nn.Module):
             h = F.relu(y + h)
         p = F.relu(F.conv2d(h, self.pol_c_w, self.pol_c_b))
         p = F.linear(p.flatten(1), self.pol_w, self.pol_b)
+        if self.pol_hidden > 0:
+            p = F.relu(p)
+            p = F.linear(p, self.pol_w2, self.pol_b2)
         v = F.relu(F.conv2d(h, self.val_c_w, self.val_c_b))
         v = F.relu(F.linear(v.flatten(1), self.val_w1, self.val_b1))
         v = torch.tanh(F.linear(v, self.val_w2, self.val_b2)).squeeze(-1)
@@ -109,43 +179,78 @@ class ChessNet(nn.Module):
         super().__init__()
         in_channels = planes_count(getattr(config, "extended_state", False)) * config.history
         c = config.num_channels
+        self.bitnet = bool(getattr(config, "bitnet", False))
+        self.policy_head_channels = int(getattr(config, "policy_head_channels", 2))
+        self.policy_hidden = int(getattr(config, "policy_hidden", 0))
+        self.value_head_channels = int(getattr(config, "value_head_channels", 1))
+        self.value_hidden = int(getattr(config, "value_hidden", 0))
+        Conv = TernaryConv2d if self.bitnet else nn.Conv2d
+        Lin = TernaryLinear if self.bitnet else nn.Linear
 
         self.input_conv = nn.Sequential(
-            nn.Conv2d(in_channels, c, 3, padding=1, bias=False),
+            Conv(in_channels, c, 3, padding=1, bias=False),
             nn.BatchNorm2d(c),
             nn.ReLU(),
         )
-        self.blocks = nn.Sequential(*[ResidualBlock(c) for _ in range(config.num_blocks)])
+        self.blocks = nn.Sequential(*[
+            ResidualBlock(c, self.bitnet) for _ in range(config.num_blocks)])
 
         # Policy head: logits cho 4672 nước
-        self.policy_head = nn.Sequential(
-            nn.Conv2d(c, 2, 1, bias=False),
-            nn.BatchNorm2d(2),
-            nn.ReLU(),
-            nn.Flatten(),
-            nn.Linear(2 * 8 * 8, POLICY_SIZE),
-        )
+        phc = self.policy_head_channels
+        if self.policy_hidden > 0:
+            self.policy_head = nn.Sequential(
+                Conv(c, phc, 1, bias=False),
+                nn.BatchNorm2d(phc),
+                nn.ReLU(),
+                nn.Flatten(),
+                Lin(phc * 8 * 8, self.policy_hidden),
+                nn.ReLU(),
+                Lin(self.policy_hidden, POLICY_SIZE),
+            )
+        else:
+            self.policy_head = nn.Sequential(
+                Conv(c, phc, 1, bias=False),
+                nn.BatchNorm2d(phc),
+                nn.ReLU(),
+                nn.Flatten(),
+                Lin(phc * 8 * 8, POLICY_SIZE),
+            )
         # Value head: scalar in [-1, 1]
-        self.value_head = nn.Sequential(
-            nn.Conv2d(c, 1, 1, bias=False),
-            nn.BatchNorm2d(1),
-            nn.ReLU(),
-            nn.Flatten(),
-            nn.Linear(8 * 8, c),
-            nn.ReLU(),
-            nn.Linear(c, 1),
-            nn.Tanh(),
-        )
+        vhc = self.value_head_channels
+        if self.value_hidden > 0:
+            self.value_head = nn.Sequential(
+                Conv(c, vhc, 1, bias=False),
+                nn.BatchNorm2d(vhc),
+                nn.ReLU(),
+                nn.Flatten(),
+                Lin(vhc * 8 * 8, self.value_hidden),
+                nn.ReLU(),
+                Lin(self.value_hidden, 1),
+                nn.Tanh(),
+            )
+        else:
+            self.value_head = nn.Sequential(
+                Conv(c, 1, 1, bias=False),
+                nn.BatchNorm2d(1),
+                nn.ReLU(),
+                nn.Flatten(),
+                Lin(8 * 8, c),
+                nn.ReLU(),
+                Lin(c, 1),
+                nn.Tanh(),
+            )
         # Dau "suy nghi": du doan nuoc TRA LOI tot nhat cua DOI THU
-        # (label tu teacher PV — nuoc ke ngay sau nuoc minh di). Chi tinh
-        # trong forward_full (train) -> predict/export khong tang chi phi.
-        self.reply_head = nn.Sequential(
-            nn.Conv2d(c, 2, 1, bias=False),
-            nn.BatchNorm2d(2),
-            nn.ReLU(),
-            nn.Flatten(),
-            nn.Linear(2 * 8 * 8, POLICY_SIZE),
-        )
+        # (chi model thuong; BitNet bo de giam tham so).
+        if self.bitnet:
+            self.reply_head = None
+        else:
+            self.reply_head = nn.Sequential(
+                nn.Conv2d(c, 2, 1, bias=False),
+                nn.BatchNorm2d(2),
+                nn.ReLU(),
+                nn.Flatten(),
+                nn.Linear(2 * 8 * 8, POLICY_SIZE),
+            )
 
         # detach reply khoi trunk: gradient reply khong day duoc hinh
         # (mac dinh True — lan dau noi reply vao trunk day top-1 42->31%)
@@ -163,7 +268,8 @@ class ChessNet(nn.Module):
         # cac tensor thieu la dau moi -> giu nguyen khoi tao ban dau.
         if strict:
             missing = set(self.state_dict()) - set(state_dict)
-            if missing and all(k.startswith("reply_head") for k in missing):
+            if self.reply_head is not None and missing and all(
+                    k.startswith("reply_head") for k in missing):
                 print(f"  [net] checkpoint cu -> khoi tao reply_head moi "
                       f"({len(missing)} tensor)", flush=True)
                 strict = False
@@ -268,7 +374,7 @@ class ChessNet(nn.Module):
                 self.blocks.train(was)
         policy = self.policy_head(h)
         value = self.value_head(h).squeeze(-1)
-        if with_reply:
+        if with_reply and self.reply_head is not None:
             # reply_doc: gradient chi cap cho reply_head, khong vao trunk
             rep_in = h.detach() if self._reply_detach else h
             return policy, value, self.reply_head(rep_in)

@@ -22,6 +22,12 @@ class Config:
     use_repetition_plane: bool = False  # kênh "lặp nước" (tốn CPU, mặc định tắt)
     extended_state: bool = False        # True = thêm 4 kênh nhập thành + 1 kênh en passant
                                         # (input 19 kênh thay vì 14; cần huấn luyện lại từ đầu)
+    bitnet: bool = False                # 1-bit (ternary BitNet b1.58) QAT: trong so Conv/Linear
+                                        # luong tu hoa {-1,0,+1} * scale theo kenh dau ra (STE)
+    policy_head_channels: int = 2       # so kenh conv 1x1 cua policy head
+    policy_hidden: int = 0              # >0 = them MLP an (phc*64 -> hidden -> 4672); 0 = kieu cu
+    value_head_channels: int = 1        # so kenh conv 1x1 cua value head
+    value_hidden: int = 0              # >0 = Linear(vhc*64 -> hidden -> 1); 0 = kieu cu
     fast_inference: bool = True         # BN-fold + TorchScript trace cho predict_batch
                                         # (MCTS/self-play nhanh ~25-35%; toán tương đương,
                                         #  nếu trace lỗi tự fallback eager)
@@ -38,6 +44,15 @@ class Config:
     avoid_repetition: bool = True   # lọc nước dẫn tới vị trí đã thấy (phá vòng lặp)
     mcts_avoid_repetition: bool = True  # coi nước lặp trong cây MCTS là hoà (0.0)
     mcts_mate_distance: bool = True     # ưu tiên mate gần (mate-in-1 > mate-in-3) + điểm mate > mọi giá trị mạng
+    material_guard: bool = True        # bật "tư duy giữ quân": chỉnh prior gốc theo SEE
+                                        # (phạt nước treo quân; pos_scale=0 -> không thưởng)
+    material_guard_beta: float = 2.0    # độ mạnh phạt nước treo quân (pawn units)
+    material_guard_pos_scale: float = 0.0  # he so phan safety > 0 (0=chi phat nuoc treo
+                                           # quan, khong thuong nuoc an quan)
+    material_quiescence: bool = False   # quiescence vat chat o moi leaf MCTS: cong/tru
+                                        # gia tri quan an duoc bang SEE (khong can mang doan)
+    material_quiescence_scale: float = 0.7  # do manh (1 pawn ~ +0.25 logit value)
+    material_quiescence_depth: int = 4  # do sau SEE cho best capture o leaf
     mcts_endgame_shaping: bool = False  # (thu nghiem, mac dinh TAT) thuong ep vua ra bien
                                         # + keo vua gan: bench KQK/KQK2/KRK 64 sims
                                         # 6/9 mate vs 7/9 khi tat -> khong giup, tat

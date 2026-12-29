@@ -18,6 +18,13 @@ public final class Mcts {
     public static final float CPUCT = 2.0f;
     private static final double VIRTUAL_LOSS = 1.0;
 
+    // "Tư duy giữ quân" (đồng bộ config.py): ở root, phạt prior nước để quân
+    // bị ăn (SEE safety âm). Mặc định chỉ phạt, không thưởng nước ăn quân.
+    public static final boolean MATERIAL_GUARD = true;
+    public static final float MATERIAL_GUARD_BETA = 2.0f;
+    public static final float MATERIAL_GUARD_POS_SCALE = 0.0f;
+    private static final int MATERIAL_GUARD_DEPTH = 4;
+
     public interface Listener {
         void onProgress(int done, int target, long elapsedMs, Node root);
     }
@@ -100,7 +107,7 @@ public final class Mcts {
         }
     }
 
-    private static void addChildren(Node leaf, float[] logits) {
+    private static void addChildren(Node leaf, float[] logits, boolean guardRoot) {
         List<Chess.Move> legal = leaf.legal;
         Chess st = leaf.state;
         int k = legal.size();
@@ -109,6 +116,13 @@ public final class Mcts {
         for (int i = 0; i < k; i++) {
             float v = logits[st.moveToIndex(legal.get(i))];
             if (!Float.isFinite(v)) v = 0f;
+            if (guardRoot && MATERIAL_GUARD) {
+                float saf = Chess.moveSafety(st, legal.get(i), MATERIAL_GUARD_DEPTH);
+                if (saf > 6f) saf = 6f;
+                else if (saf < -12f) saf = -12f;
+                if (saf > 0f) saf *= MATERIAL_GUARD_POS_SCALE;
+                v += MATERIAL_GUARD_BETA * saf;
+            }
             lg[i] = v;
             if (v > mx) mx = v;
         }
@@ -231,7 +245,7 @@ public final class Mcts {
 
         // Mở rộng gốc trước để batch đầu tiên có nhiều lá khác nhau.
         Engine.Eval rootEv = engine.eval(state);
-        addChildren(root, rootEv.logits);
+        addChildren(root, rootEv.logits, true);
         root.W += rootEv.value;
         root.N = 1;
         long evalCalls = 1;
@@ -315,7 +329,7 @@ public final class Mcts {
                     int ei = evalIdx[li];
                     if (ei < 0) continue;
                     Node leaf = leaves.get(li);
-                    addChildren(leaf, br.logits[ei]);
+                    addChildren(leaf, br.logits[ei], false);
                     vals[li] = br.values[ei];
                 }
             }

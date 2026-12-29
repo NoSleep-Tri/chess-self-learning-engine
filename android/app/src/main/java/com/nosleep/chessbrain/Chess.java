@@ -502,6 +502,151 @@ public final class Chess {
         return planes;
     }
 
+    // ---------------- "Tư duy giữ quân": SEE / material safety ----------------
+    // Đồng bộ với material_reason.py: giá trị pawn, SEE theo chuỗi ăn-đổi-net.
+    public static int seePieceValue(char p) {
+        switch (Character.toLowerCase(p)) {
+            case 'p': return 1;
+            case 'n': case 'b': return 3;
+            case 'r': return 5;
+            case 'q': return 9;
+            case 'k': return 100; // vua không bị ăn thật -> đắt nhất khi chọn quân ăn
+            default: return 0;
+        }
+    }
+
+    public static boolean isCaptureMove(Chess s, Move m) {
+        return m.epCapture || (m.to >= 0 && m.to < 64 && s.b[m.to] != '.');
+    }
+
+    public static int capturedValue(Chess s, Move m) {
+        if (m.epCapture) return 1;
+        char c = s.b[m.to];
+        if (c == '.') return 0;
+        char t = Character.toLowerCase(c);
+        switch (t) {
+            case 'p': return 1;
+            case 'n': case 'b': return 3;
+            case 'r': return 5;
+            case 'q': return 9;
+            default: return 0;
+        }
+    }
+
+    /**
+     * SEE nhanh cho nước ăn `m` của bên đang đi (pawn units), đồng bộ
+     * material_reason.see_fast. Dùng attackersMask + đệ quy chọn quân rẻ nhất.
+     */
+    private static int seeRecMask(char[] bd, boolean sideWhite, int onSqValue,
+                                  long attW, long attB, int depth) {
+        long mask = sideWhite ? attW : attB;
+        if (mask == 0L || depth <= 0) return 0;
+        int bestSq = -1, bestV = Integer.MAX_VALUE;
+        long m = mask;
+        while (m != 0L) {
+            int sq = Long.numberOfTrailingZeros(m);
+            m &= m - 1;
+            int v = seePieceValue(bd[sq]);
+            if (v < bestV) { bestV = v; bestSq = sq; }
+        }
+        long bit = 1L << bestSq;
+        if (sideWhite) attW &= ~bit; else attB &= ~bit;
+        int oppNet = seeRecMask(bd, !sideWhite, bestV, attW, attB, depth - 1);
+        return Math.max(0, onSqValue - oppNet);
+    }
+
+    public static long attackersMask(char[] bd, int sq, boolean byWhite) {
+        long mask = 0L;
+        int f = sq & 7, r = sq >> 3;
+        int pr = byWhite ? r - 1 : r + 1;
+        char pawn = byWhite ? 'P' : 'p';
+        if (pr >= 0 && pr < 8) {
+            if (f > 0 && bd[pr * 8 + f - 1] == pawn) mask |= 1L << (pr * 8 + f - 1);
+            if (f < 7 && bd[pr * 8 + f + 1] == pawn) mask |= 1L << (pr * 8 + f + 1);
+        }
+        char knight = byWhite ? 'N' : 'n';
+        for (int[] d : KNIGHT_D) {
+            int nf = f + d[0], nr = r + d[1];
+            if (inB(nf, nr) && bd[nr * 8 + nf] == knight) mask |= 1L << (nr * 8 + nf);
+        }
+        char king = byWhite ? 'K' : 'k';
+        for (int[] d : KING_D) {
+            int nf = f + d[0], nr = r + d[1];
+            if (inB(nf, nr) && bd[nr * 8 + nf] == king) mask |= 1L << (nr * 8 + nf);
+        }
+        char rook = byWhite ? 'R' : 'r';
+        char bishop = byWhite ? 'B' : 'b';
+        char queen = byWhite ? 'Q' : 'q';
+        for (int[] d : ROOK_DIRS) {
+            int nf = f + d[0], nr = r + d[1];
+            while (inB(nf, nr)) {
+                char p = bd[nr * 8 + nf];
+                if (p != '.') {
+                    if (p == rook || p == queen) mask |= 1L << (nr * 8 + nf);
+                    break;
+                }
+                nf += d[0]; nr += d[1];
+            }
+        }
+        for (int[] d : BISHOP_DIRS) {
+            int nf = f + d[0], nr = r + d[1];
+            while (inB(nf, nr)) {
+                char p = bd[nr * 8 + nf];
+                if (p != '.') {
+                    if (p == bishop || p == queen) mask |= 1L << (nr * 8 + nf);
+                    break;
+                }
+                nf += d[0]; nr += d[1];
+            }
+        }
+        return mask;
+    }
+
+    public static int seeFast(Chess s, Move m, int maxDepth) {
+        if (!isCaptureMove(s, m)) return 0;
+        int victim = capturedValue(s, m);
+        char mover = s.b[m.from];
+        int moverVal = seePieceValue(mover);
+        long attW = attackersMask(s.b, m.to, true);
+        long attB = attackersMask(s.b, m.to, false);
+        long bit = 1L << m.from;
+        if (s.white) attW &= ~bit; else attB &= ~bit;
+        int oppNet = seeRecMask(s.b, !s.white, moverVal, attW, attB, maxDepth - 1);
+        return victim - oppNet;
+    }
+
+    public int bestCaptureGain(int maxDepth) {
+        int best = 0;
+        List<Move> moves = legalMoves();
+        for (Move m : moves) {
+            if (!isCaptureMove(this, m)) continue;
+            int g = seeFast(this, m, maxDepth);
+            if (g > best) best = g;
+        }
+        return best;
+    }
+
+    /**
+     * Điểm "tư duy giữ quân" của nước `m` (pawn units):
+     * vật chất ăn được ngay - vật chất tối đa đối phương ăn lại (SEE).
+     */
+    public static float moveSafety(Chess s, Move m, int maxDepth) {
+        int ownRaw = capturedValue(s, m);
+        Chess after = applyMove(s, m);
+        List<Move> oppMoves = after.legalMoves();
+        if (oppMoves.isEmpty()) {
+            return after.inCheck() ? 100.0f : 0.0f;
+        }
+        if (after.insufficientMaterial()) return 0.0f;
+        int oppGain = 0;
+        for (Move om : oppMoves) {
+            if (!isCaptureMove(after, om)) continue;
+            int g = seeFast(after, om, maxDepth);
+            if (g > oppGain) oppGain = g;
+        }
+        return (float) (ownRaw - oppGain);
+    }
+
     public int materialWhite() {
         int d = 0;
         for (char p : b) {

@@ -526,8 +526,8 @@ python export_html.py --checkpoint checkpoints/supervised.pt
 ```
 
 Sinh ra `brain.html` (~2,5 MB) chứa toàn bộ trọng số của checkpoint
-(gộp BatchNorm + lượng tử **int16**) cùng bộ luật cờ, MCTS và giao diện đấu
-cờ tự chứa. Mở file bằng trình duyệt là đấu ngay với AI, không cần PyTorch
+(gộp BatchNorm + lượng tử **int16**) cùng bộ luật cờ, MCTS (kèm **tư duy giữ quân** SEE ở root) và giao diện
+đấu cờ tự chứa. Mở file bằng trình duyệt là đấu ngay với AI, không cần PyTorch
 hay mạng. (Mặc định không truyền `--checkpoint` thì lấy `best.pt`.)
 
 **Kiểm tra parity HTML ↔ PyTorch** sau mỗi lần xuất (bắt buộc trước khi push):
@@ -592,6 +592,44 @@ skill 0 depth 1 (0,25 ở 256 sims) — xem mục chưng cất Stockfish.
 - `brain.html`, `android/.../model*.onnx`, `exports/brain_latest.npz` và
   `exports/brain_latest.pt` đều đã cập nhật từ `checkpoints/sf_distill_best.pt`
   (iteration 1116).
+
+### Tư duy giữ quân — suy luận vật chất bằng SEE (30/12/2026)
+
+Thay vì chỉ để mạng neural "học thế cờ" rồi đoán value, engine có module
+suy luận tường minh về việc giữ quân (`material_reason.py` + tích hợp MCTS):
+
+- `see_fast(board, move)`: Static Exchange Evaluation (chuỗi ăn–đổi–net),
+  dùng `attackers_mask` + swap-list, ~0,07 ms/nước ăn.
+- `move_safety(board, move)`: vật chất ăn được ngay − mức lợi tối đa đối
+  phương ăn lại (SEE) sau nước đi. Nước treo hậu ≈ −9, treo xe ≈ −5, rút quân
+  an toàn ≥ 0.
+- `material_guard` (bật mặc định: `beta=2.0`, `pos_scale=0.0`): ở root MCTS
+  cộng `beta * clip(move_safety, -12, 6)` vào logit trước softmax → giảm
+  prior các nước treo quân, **không thưởng** nước ăn quân (chỉ phạt) để
+  không làm lệch thế cờ. Đã port sang Android Java (`Chess.moveSafety` +
+  `Mcts.addChildren`) và `brain_template.html` (`moveSafetyJs`).
+- `material_quiescence` (tắt mặc định): cộng SEE capture gain ở leaf; thử
+  nghiệm không giảm blunder nên không bật.
+
+Kết quả benchmark (MCTS 256 sims, batch 16):
+
+| Thí nghiệm | Baseline | material_guard (beta 2.0) |
+|---|---|---|
+| 60 thế cờ nguy hiểm vật chất: chọn nước treo quân (safety ≤ −1) | 27/60 (45,0%) | **4/60 (6,7%)** |
+| Chọn nước có safety tốt nhất | 32/60 (53,3%) | **52/60 (86,7%)** |
+| Mất safety trung bình | 1,45 pawn | **0,12 pawn** |
+| Đối đầu cùng model, guard ON vs OFF (16 ván, 256 sims) | — | **0,81 (12W 2D 2L)** |
+| vs Stockfish skill 0 depth 2 (16 ván, 256 sims) | 0,59 (9W 0D 6L 1max) | 0,53 (8W 0D 7L 1max) |
+
+- Đối đầu Stockfish depth 2: guard và baseline chênh đúng 1 ván trên 16 (trong
+  nhiễu); trong khi đối đầu trực tiếp cùng model guard thắng rõ (12W 2D 2L) và
+  giảm blunder vật chất từ 45% xuống 6,7% — tức "tư duy giữ quân" không đánh
+  đổi sức mạnh thế cờ để giữ quân.
+
+- Kiểm chứng logic: `test_material.py` (SEE, safety, prior shaping, MCTS
+  guard/quiescence); Java khớp Python 757/757 nước, JS khớp Python 803/803
+  nước trên các thế cờ nguy hiểm; parity `brain.html` vs PyTorch 25/25 FEN
+  top-3 trùng, max |Δvalue| = 0,000465 (< 0,001). Android 1.4 / versionCode 5.
 
 ### Value head biết giá trị quân (diag_material)
 
@@ -702,4 +740,6 @@ thành, en passant.
   `checkpoints/sf_distill_best.pt`, lấy cấu hình từ `checkpoints/boost_full.pt`,
   xuất cả `model.onnx` B=1 và `model_b8.onnx` B=8), sau đó commit
   `android/.../assets/model*.onnx`. Build release bằng `gradle assembleRelease`.
-- Version: `versionCode 4` / `versionName "1.3"` (29/12/2026).
+- Version: `versionCode 5` / `versionName "1.4"` (30/12/2026): thêm **tư duy
+  giữ quân** (`Chess.moveSafety` + `Mcts.addChildren`) ở root MCTS cho cả app
+  local và chế độ Chess.com; model giữ nguyên `sf_distill_best.pt` (iteration 1116).

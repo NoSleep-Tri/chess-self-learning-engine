@@ -18,6 +18,7 @@ from typing import Dict, List, Optional
 import chess
 import numpy as np
 
+from material_reason import best_capture_fast, move_safety
 from chess_game import (
     PIECE_VALUES,
     POLICY_SIZE,
@@ -84,7 +85,7 @@ class Node:
     __slots__ = ("_board", "prev_planes", "parent", "prior", "move",
                  "children", "W", "N", "_terminal", "terminal_value",
                  "no_progress", "_key", "history_keys", "check_rep",
-                 "_legal", "_indices")
+                 "_legal", "_indices", "_mg_done")
 
     def __init__(self, board: Optional[chess.Board],
                  prev_planes: List[np.ndarray],
@@ -117,6 +118,7 @@ class Node:
         # legal_policy_mask sinh nước lần 2 -> gấp đôi chi phí python-chess.
         self._legal = None
         self._indices = None
+        self._mg_done = False          # da ap material_guard (chi root 1 lan)
 
     @property
     def board(self) -> chess.Board:
@@ -254,6 +256,33 @@ def _blend_root_noise(root: Node, config) -> None:
         child.prior = (1.0 - eps) * child.prior + eps * float(n)
 
 
+def _shape_material_prior(board, moves, probs, beta, pos_scale=1.0):
+    """Chinh prior theo SEE safety: treo quan bi ha manh, giu quan duoc nang."""
+    saf = np.array([move_safety(board, mv, 4) for mv in moves], dtype=np.float64)
+    saf = np.clip(saf, -12.0, 6.0)
+    if pos_scale != 1.0:
+        saf = np.where(saf > 0.0, saf * pos_scale, saf)
+    logp = np.log(np.maximum(probs, 1e-12)) + beta * saf
+    logp -= logp.max()
+    mp = np.exp(logp)
+    tot = mp.sum()
+    return mp / tot if tot > 0 else probs
+
+
+def _apply_capture_bonus(v: float, gain: int, scale: float) -> float:
+    """Leaf quiescence: cong gia tri quan an duoc (SEE) vao value side-to-move.
+
+    Value head hoc theo tanh(cp/400) => 1 pawn = 100cp ~ +0.25 logit. Tinh
+    trong khong gian logit de khong vuot [-1, 1] va nhat quan voi thang gia
+    tri cua mang.
+    """
+    if gain <= 0 or scale <= 0:
+        return v
+    v = max(-0.985, min(0.985, float(v)))
+    logit = math.atanh(v) + 0.25 * float(scale) * min(int(gain), 12)
+    return math.tanh(logit)
+
+
 def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
              network, config, temperature: float = 1.0,
              add_noise: bool = False,
@@ -276,6 +305,12 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
     check_rep = bool(getattr(config, "mcts_avoid_repetition", True))
     mate_dist = bool(getattr(config, "mcts_mate_distance", True))
     shaping = bool(getattr(config, "mcts_endgame_shaping", True))
+    material_guard = bool(getattr(config, "material_guard", False))
+    mg_beta = float(getattr(config, "material_guard_beta", 0.6))
+    mg_pos = float(getattr(config, "material_guard_pos_scale", 1.0))
+    mat_quiescence = bool(getattr(config, "material_quiescence", False))
+    mq_scale = float(getattr(config, "material_quiescence_scale", 0.7))
+    mq_depth = int(getattr(config, "material_quiescence_depth", 4))
 
     # Key các vị trí TRƯỚC root (lịch sử ván thật) -> phát hiện nước quay lại
     # vị trí cũ trong cây. Caller (self_play) có thể truyền set tích luỹ để
@@ -309,6 +344,13 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
     else:
         root.check_rep = check_rep
     root.history_keys = history_keys
+    if material_guard and root.children and not root._mg_done:
+        _moves = list(root.children.keys())
+        _probs = np.array([root.children[m].prior for m in _moves], dtype=np.float64)
+        _probs = _shape_material_prior(root.board, _moves, _probs, mg_beta, mg_pos)
+        for _m, _p in zip(_moves, _probs):
+            root.children[_m].prior = float(_p)
+        root._mg_done = True
     if add_noise and root.children:
         # root đã được mở rộng từ lượt trước -> blend noise vào prior cũ
         _blend_root_noise(root, config)
@@ -387,6 +429,10 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
                 v = float(vals_b[i])
                 if shaping:
                     v += _endgame_shaping(n.board)
+                if mat_quiescence and not n._terminal:
+                    _g, _ = best_capture_fast(n.board, mq_depth)
+                    if _g > 0:
+                        v = _apply_capture_bonus(v, _g, mq_scale)
                 values[id(n)] = v
                 logits = logits_b[i]
                 moves = n._legal
@@ -395,6 +441,10 @@ def run_mcts(root_board: chess.Board, root_prev_planes: List[np.ndarray],
                     indices = [move_to_index(mv, n.board) for mv in moves]
                     n._indices = indices
                 move_probs = softmax_indices(logits, indices)
+                if material_guard and n is root and not n._mg_done and moves:
+                    move_probs = _shape_material_prior(
+                        n.board, moves, move_probs, mg_beta, mg_pos)
+                    n._mg_done = True
 
                 # Dirichlet noise chỉ thêm ở root để tăng khám phá
                 if n is root and add_noise and moves:

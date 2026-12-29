@@ -439,7 +439,101 @@ function moveToIndex(m, s){
   return m.from*73 + plane;
 }
 
+/* ============ "Tư duy giữ quân": SEE / material safety (khớp material_reason.py) ============ */
+const SEE_VAL = { p:1, n:3, b:3, r:5, q:9, k:100 };
+function seePieceVal(ch){ return SEE_VAL[ch.toLowerCase()] || 0; }
+function isCaptureJs(s, m){ return m.epCapture || s.b[m.to] !== '.'; }
+function capturedValueJs(s, m){
+  if (m.epCapture) return 1;
+  const ch = s.b[m.to];
+  if (ch === '.') return 0;
+  const t = ch.toLowerCase();
+  return t === 'k' ? 0 : (SEE_VAL[t] || 0);
+}
+function attackersMaskJs(bd, sq, byWhite){
+  const list = [];
+  const f = sq & 7, r = sq >> 3;
+  const pr = byWhite ? r - 1 : r + 1;
+  const pawn = byWhite ? 'P' : 'p';
+  if (pr >= 0 && pr < 8){
+    if (f > 0 && bd[pr*8+f-1] === pawn) list.push(pr*8+f-1);
+    if (f < 7 && bd[pr*8+f+1] === pawn) list.push(pr*8+f+1);
+  }
+  const knight = byWhite ? 'N' : 'n';
+  for (const [df,dr] of KNIGHT_D){
+    const nf=f+df, nr=r+dr;
+    if (inB(nf,nr) && bd[nr*8+nf] === knight) list.push(nr*8+nf);
+  }
+  const king = byWhite ? 'K' : 'k';
+  for (const [df,dr] of KING_D){
+    const nf=f+df, nr=r+dr;
+    if (inB(nf,nr) && bd[nr*8+nf] === king) list.push(nr*8+nf);
+  }
+  const rook = byWhite ? 'R' : 'r', bishop = byWhite ? 'B' : 'b', queen = byWhite ? 'Q' : 'q';
+  for (const [df,dr] of [[0,1],[0,-1],[1,0],[-1,0]]){
+    let nf=f+df, nr=r+dr;
+    while (inB(nf,nr)){
+      const p = bd[nr*8+nf];
+      if (p !== '.'){ if (p === rook || p === queen) list.push(nr*8+nf); break; }
+      nf+=df; nr+=dr;
+    }
+  }
+  for (const [df,dr] of [[1,1],[1,-1],[-1,1],[-1,-1]]){
+    let nf=f+df, nr=r+dr;
+    while (inB(nf,nr)){
+      const p = bd[nr*8+nf];
+      if (p !== '.'){ if (p === bishop || p === queen) list.push(nr*8+nf); break; }
+      nf+=df; nr+=dr;
+    }
+  }
+  return list;
+}
+function seeRecMaskJs(bd, sideWhite, onSqValue, attW, attB, depth){
+  const mask = sideWhite ? attW : attB;
+  if (!mask.length || depth <= 0) return 0;
+  let bi = 0, bv = Infinity;
+  for (let i=0;i<mask.length;i++){
+    const v = seePieceVal(bd[mask[i]]);
+    if (v < bv){ bv = v; bi = i; }
+  }
+  mask.splice(bi, 1);
+  const oppNet = seeRecMaskJs(bd, !sideWhite, bv, attW, attB, depth - 1);
+  return Math.max(0, onSqValue - oppNet);
+}
+function seeFastJs(s, m, maxDepth){
+  if (!isCaptureJs(s, m)) return 0;
+  const victim = capturedValueJs(s, m);
+  const moverVal = seePieceVal(s.b[m.from]);
+  const attW = attackersMaskJs(s.b, m.to, true);
+  const attB = attackersMaskJs(s.b, m.to, false);
+  if (s.turn === 'w'){
+    const i = attW.indexOf(m.from); if (i >= 0) attW.splice(i, 1);
+  } else {
+    const i = attB.indexOf(m.from); if (i >= 0) attB.splice(i, 1);
+  }
+  const oppNet = seeRecMaskJs(s.b, s.turn !== 'w', moverVal, attW, attB, maxDepth - 1);
+  return victim - oppNet;
+}
+function moveSafetyJs(s, m, maxDepth){
+  const ownRaw = capturedValueJs(s, m);
+  const after = applyMove(s, m);
+  const lm = legalMoves(after);
+  if (lm.length === 0) return inCheck(after) ? 100 : 0;
+  if (insufficientMaterial(after.b)) return 0;
+  let oppGain = 0;
+  for (const om of lm){
+    if (!isCaptureJs(after, om)) continue;
+    const g = seeFastJs(after, om, maxDepth);
+    if (g > oppGain) oppGain = g;
+  }
+  return ownRaw - oppGain;
+}
+
 /* ============ MCTS thu gọn cho trình duyệt (chia lát -> suy luận mượt) ============ */
+const MATERIAL_GUARD = true;
+const MATERIAL_GUARD_BETA = 2.0;
+const MATERIAL_GUARD_POS_SCALE = 0.0;
+const MATERIAL_GUARD_DEPTH = 4;
 function expandInfo(s){
   const legal = legalMoves(s);
   if (legal.length === 0) return { legal, terminal: inCheck(s) ? -1 : 0 };
@@ -504,6 +598,14 @@ async function searchMove(s, onTick){
       const fwd = forward(encode(node.state));
       let mx = -Infinity;
       const logits = node.legal.map(m => fwd.logits[moveToIndex(m, node.state)]);
+      if (node === root && MATERIAL_GUARD){
+        for (let j=0; j<logits.length; j++){
+          let saf = moveSafetyJs(node.state, node.legal[j], MATERIAL_GUARD_DEPTH);
+          if (saf > 6) saf = 6; else if (saf < -12) saf = -12;
+          if (saf > 0) saf *= MATERIAL_GUARD_POS_SCALE;
+          logits[j] += MATERIAL_GUARD_BETA * saf;
+        }
+      }
       for (const v of logits) if (v > mx) mx = v;
       let sum = 0; const exps = logits.map(v => { const e = Math.exp(v-mx); sum += e; return e; });
       node.legal.forEach((m, j) => {
