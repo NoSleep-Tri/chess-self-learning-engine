@@ -625,3 +625,19 @@ thành, en passant.
 - Đấu với engine bên ngoài qua UCI để đo trình độ thật (Elo khách quan).
 - Lịch sử huấn luyện chi tiết: xem `git log` — mỗi mẻ train/export đều là
   một commit riêng với số liệu trong message.
+
+
+---
+
+## 18. App Android (native, nhanh hơn brain.html)
+
+- Thư mục `android/`: app Java thuần (không WebView) dùng **ONNX Runtime** chạy
+  `assets/model.onnx` (export từ checkpoint bằng `export_onnx.py`, Conv+BN đã gộp,
+  float32, ~3,8 MB) + luật cờ đầy đủ + MCTS native + giao diện bàn cờ.
+- Chế độ AI: Policy (1 lần forward) · MCTS 16/64/128/256/512 · MCTS theo thời gian
+  (1/2/5 giây). Có chọn cầm Trắng/Đen, đi lại, phong cấp, ghi log suy luận + PV.
+- Build tự động bằng GitHub Actions (`.github/workflows/android.yml`): mỗi lần push
+  thay đổi trong `android/` sẽ build APK và cập nhật release:
+  https://github.com/NoSleep-Tri/chess-self-learning-engine/releases/tag/android-latest
+- Export lại model: `python export_onnx.py` (mặc định từ `checkpoints/top3_best.pt`,
+  lấy cấu hình từ `checkpoints/boost_full.pt`), sau đó commit `android/.../model.onnx`.
