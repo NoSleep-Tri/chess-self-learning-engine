@@ -52,7 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class ChessComActivity extends Activity {
 
     private static final String[] MODES = {
-            "Policy (nhanh)", "MCTS 16", "MCTS 32", "MCTS 64", "MCTS 128", "MCTS 256"
+            "Policy (nhanh)", "MCTS 16", "MCTS 32", "MCTS 64", "MCTS 128", "MCTS 256", "MCTS ∞"
     };
     private static final String START_URL = "https://www.chess.com/play/online";
 
@@ -114,7 +114,7 @@ public final class ChessComActivity extends Activity {
                 android.R.layout.simple_spinner_item, MODES);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         modeSpinner.setAdapter(adapter);
-        modeSpinner.setSelection(2); // MCTS 32
+        modeSpinner.setSelection(6); // MCTS ∞ — mặc định suy nghĩ không giới hạn
         modeSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 reanalyzeLatest();
@@ -305,7 +305,7 @@ public final class ChessComActivity extends Activity {
 
     private String selectedMode() {
         Object item = modeSpinner == null ? null : modeSpinner.getSelectedItem();
-        return item == null ? "MCTS 32" : item.toString();
+        return item == null ? "MCTS ∞" : item.toString();
     }
 
     private void updateStatus() {
@@ -448,9 +448,40 @@ public final class ChessComActivity extends Activity {
                     if (mode.startsWith("Policy")) {
                         res = Mcts.policySearch(st, engine);
                     } else {
-                        int sims = parseLeadingInt(mode);
-                        if (sims <= 0) sims = 32;
-                        res = Mcts.search(st, engine, sims, 0L, cancel, null);
+                        final boolean infinite = mode.indexOf('∞') >= 0;
+                        final int sims;
+                        if (infinite) {
+                            sims = Integer.MAX_VALUE;
+                        } else {
+                            int parsed = parseLeadingInt(mode);
+                            sims = parsed > 0 ? parsed : 32;
+                        }
+                        Mcts.Listener listener = null;
+                        if (infinite) {
+                            listener = new Mcts.Listener() {
+                                @Override public void onProgress(int done, int target,
+                                                                 long elapsedMs, Mcts.Node root) {
+                                    if (destroyed || gen != analysisGen.get() || !suggestionsOn.get()) return;
+                                    try {
+                                        final JSONObject progress = buildProgressPayload(
+                                                st, root, done, elapsedMs, mode, complete);
+                                        if (progress == null) return;
+                                        final String bestNow = progress.optString("best", "");
+                                        main.post(new Runnable() {
+                                            @Override public void run() {
+                                                if (destroyed || gen != analysisGen.get()
+                                                        || !suggestionsOn.get()) return;
+                                                callOverlayDraw(progress);
+                                                monitorStatus = "Đang phân tích ∞: " + bestNow
+                                                        + " • " + done + " lượt";
+                                                updateStatus();
+                                            }
+                                        });
+                                    } catch (Exception ignored) {}
+                                }
+                            };
+                        }
+                        res = Mcts.search(st, engine, sims, 0L, cancel, listener);
                     }
                     if (gen != analysisGen.get() || destroyed) return;
 
@@ -521,6 +552,8 @@ public final class ChessComActivity extends Activity {
                 item.put("s", c.N + " lk, Q " + String.format(Locale.US, "%.2f", c.q()));
                 top.put(item);
             }
+            String pv = Mcts.pv(res.root, 8);
+            if (pv.length() > 0) o.put("pv", pv);
         } else if (res.bestMove != null) {
             JSONObject item = new JSONObject();
             item.put("m", res.bestMove.uci());
@@ -535,6 +568,42 @@ public final class ChessComActivity extends Activity {
         if (res.evals > 0) info.append(" • ").append(res.evals).append(" NN");
         if (!st.white) info.append(" • lượt Đen");
         else info.append(" • lượt Trắng");
+        o.put("info", info.toString());
+        if (!complete) o.put("note", "FEN ước lượng (thiếu quyền nhập thành / en passant)");
+        return o;
+    }
+
+    private JSONObject buildProgressPayload(Chess st, Mcts.Node root, int done,
+                                            long elapsedMs, String mode,
+                                            boolean complete) throws Exception {
+        List<Mcts.Node> tops = Mcts.topChildren(root, 3);
+        if (tops.isEmpty()) return null;
+
+        JSONObject o = new JSONObject();
+        o.put("best", tops.get(0).move.uci());
+        float rootV = (float) (root.W / Math.max(1, root.N));
+        float whiteV = st.white ? rootV : -rootV;
+        o.put("eval", String.format(Locale.US, "%+.2f", whiteV));
+
+        JSONArray top = new JSONArray();
+        int n = Math.min(3, tops.size());
+        for (int i = 0; i < n; i++) {
+            Mcts.Node c = tops.get(i);
+            JSONObject item = new JSONObject();
+            item.put("m", c.move.uci());
+            item.put("s", c.N + " lk, Q " + String.format(Locale.US, "%.2f", c.q()));
+            top.put(item);
+        }
+        o.put("top", top);
+
+        String pv = Mcts.pv(root, 8);
+        if (pv.length() > 0) o.put("pv", pv);
+
+        StringBuilder info = new StringBuilder();
+        info.append(engine.provider()).append(" • ").append(mode);
+        info.append(" • ").append(done).append(" lượt");
+        info.append(" • ").append(elapsedMs).append(" ms");
+        info.append(st.white ? " • lượt Trắng" : " • lượt Đen");
         o.put("info", info.toString());
         if (!complete) o.put("note", "FEN ước lượng (thiếu quyền nhập thành / en passant)");
         return o;

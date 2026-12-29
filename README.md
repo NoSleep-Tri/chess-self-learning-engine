@@ -649,7 +649,9 @@ thành, en passant.
   `assets/chess_com_monitor.js` đọc FEN từ bàn cờ (ưu tiên `board.game.getFEN()`, fallback DOM),
   gửi về Java qua cầu JavaScript có token, Engine/MCTS native phân tích rồi vẽ mũi tên
   3 nước tốt nhất + eval + top nước ngay trên bàn cờ. Có nút bật/tắt gợi ý và chọn
-  Policy/MCTS 16–256. Không tự động đi quân. Đây là app đồng hành dùng WebView, không sửa
+  Policy/MCTS 16–256/MCTS ∞ (mặc định, chạy liên tục và cập nhật gợi ý + PV theo thời gian thực
+  cho tới khi thế cờ đổi hoặc tắt gợi ý). Không tự động đi quân. App cờ local cũng có
+  `MCTS ∞` (bấm `Dừng & đi` để chốt nước tốt nhất hiện tại). Đây là app đồng hành dùng WebView, không sửa
   APK chính thức của chess.com.
 - APK được **ký cố định** bằng `android/chessbrain.jks` (keystore side-load, mật khẩu
   `chessbrain123`/alias `chessbrain`) nên các bản sau cài đè lên bản trước không cần gỡ

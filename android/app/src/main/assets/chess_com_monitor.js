@@ -346,6 +346,7 @@
         if (parts.length) lines.push(parts.join("   "));
       }
     }
+    if (data.pv) lines.push("PV: " + String(data.pv));
     if (data.info) lines.push(String(data.info));
     if (data.note) lines.push("⚠ " + String(data.note));
 

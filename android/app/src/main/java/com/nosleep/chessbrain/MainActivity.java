@@ -32,7 +32,7 @@ public final class MainActivity extends Activity {
 
     private static final String[] MODES = {
             "Policy (nhanh)", "MCTS 8", "MCTS 16", "MCTS 32", "MCTS 64",
-            "MCTS 128", "MCTS 256", "MCTS 512", "MCTS 1 giây", "MCTS 2 giây", "MCTS 5 giây"
+            "MCTS 128", "MCTS 256", "MCTS 512", "MCTS 1 giây", "MCTS 2 giây", "MCTS 5 giây", "MCTS ∞"
     };
     private static final String[] COLORS = {"Cầm Trắng", "Cầm Đen"};
 
@@ -280,7 +280,15 @@ public final class MainActivity extends Activity {
             statusView.setText("Lượt của AI…");
         }
         movesView.setText(TextUtils.join("  ", moveLog));
-        undoBtn.setEnabled(engine != null && history.size() > 1 && !aiThinking);
+        Object modeObj = modeSpinner == null ? null : modeSpinner.getSelectedItem();
+        boolean infiniteMode = modeObj != null && modeObj.toString().indexOf('∞') >= 0;
+        if (aiThinking && infiniteMode) {
+            undoBtn.setText("Dừng & đi");
+            undoBtn.setEnabled(true);
+        } else {
+            undoBtn.setText("Đi lại");
+            undoBtn.setEnabled(engine != null && history.size() > 1 && !aiThinking);
+        }
         newBtn.setEnabled(engine != null);
     }
 
@@ -360,8 +368,9 @@ public final class MainActivity extends Activity {
     private String progressLine(int done, int target, long elapsedMs, Mcts.Node root,
                                 boolean timed) {
         StringBuilder sb = new StringBuilder();
+        boolean unlimited = timed || target >= 1000000;
         sb.append(String.format(Locale.US, "Đang suy luận %d%s lượt (%.1fs)",
-                done, timed ? "" : "/" + target, elapsedMs / 1000.0));
+                done, unlimited ? "" : "/" + target, elapsedMs / 1000.0));
         List<Mcts.Node> tops = Mcts.topChildren(root, 3);
         if (!tops.isEmpty()) {
             sb.append(" — dẫn đầu: ");
@@ -466,7 +475,10 @@ public final class MainActivity extends Activity {
                     } else {
                         final int sims;
                         final long timeMs;
-                        if (mode.contains("giây")) {
+                        if (mode.indexOf('∞') >= 0) {
+                            sims = Integer.MAX_VALUE;
+                            timeMs = 0;
+                        } else if (mode.contains("giây")) {
                             timeMs = Math.max(1, parseLeadingInt(mode)) * 1000L;
                             sims = 1000000;
                         } else {
@@ -568,7 +580,17 @@ public final class MainActivity extends Activity {
     }
 
     private void undo() {
-        if (engine == null || aiThinking) return;
+        if (engine == null) return;
+        if (aiThinking) {
+            Object sel = modeSpinner == null ? null : modeSpinner.getSelectedItem();
+            boolean infiniteMode = sel != null && sel.toString().indexOf('∞') >= 0;
+            if (infiniteMode && activeCancel != null) {
+                activeCancel.set(true);
+                undoBtn.setEnabled(false);
+                statusView.setText("Đang dừng & đi nước tốt nhất…");
+            }
+            return;
+        }
         if (history.size() <= 1) return;
         cancelAi();
         while (history.size() > 1) {
