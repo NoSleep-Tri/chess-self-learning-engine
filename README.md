@@ -631,6 +631,31 @@ Kết quả benchmark (MCTS 256 sims, batch 16):
   nước trên các thế cờ nguy hiểm; parity `brain.html` vs PyTorch 25/25 FEN
   top-3 trùng, max |Δvalue| = 0,000465 (< 0,001). Android 1.4 / versionCode 5.
 
+### "Mô hình hoạt động như thuật toán" — alpha-beta + quiescence (30/12/2026)
+
+Bên cạnh MCTS/neural, engine có lớp suy luận tường minh kiểu thuật toán cổ điển
+(`algo_search.py`, `AlgoSearch.java`, và bản JS trong `brain_template.html`):
+
+- **Tìm kiếm:** negamax alpha-beta với iterative deepening, **quiescence search**
+  (nước ăn/phong cấp + thoát chiếu), sắp nước MVV-LVA / killer / history.
+- **Đánh giá tĩnh (centipawn):** vật chất + piece-square tables; vua mid/endgame
+  theo phase; tượng cặp; tốt thông/cô lập/chồng; xe mở cột.
+- **Vai trò model neural:** policy logits chỉ dùng để **xếp thứ tự nước ở root**
+  (một forward), còn nước đi do alpha-beta quyết định — hoạt động như một thuật
+  toán, không phụ thuộc value head. Policy/MCTS vẫn giữ để chọn khi cần.
+- **Chế độ:** Android `Thuật toán` (sâu 3) / `Thuật toán sâu` (sâu 4); `brain.html`
+  có `Thuật toán alpha-beta sâu 3` (mặc định) và `sâu 4`. Android local +
+  Chess.com mặc định `Thuật toán`.
+- **Kết quả bench** (`bench_algo.py`, depth 3, qdepth 4, 8 ván riêng): thắng
+  Stockfish skill 0 depth 2 **8W 0D 0L** (1,00), 95 giây; trước đó bản neural
+  MCTS 256 + material guard đạt 0,53 (8W 0D 7L 1max / 16 ván). Hai bench khác
+  mẫu nên chỉ tham khảo, nhưng cho thấy lớp alpha-beta rất hiệu quả với thế cờ
+  có chiến thuật rõ.
+- **Kiểm chứng:** `test_algo.py` (mate-in-1, ăn hậu treo, vật chất, không sửa
+  board của caller); eval Python/Java/JS khớp **23/23 FEN**, điểm search khớp
+  **23/23 FEN** ở depth 1–3 (khác biệt nước đi chỉ ở thế cờ hoà điểm do thứ tự
+  nước; root có policy neural nên không gặp trên app). Toàn bộ Java compile OK.
+
 ### Value head biết giá trị quân (diag_material)
 
 | Thế cờ | Trước | Sau |
@@ -717,19 +742,22 @@ thành, en passant.
   - Model xuất **static batch** (1 và 8) tránh lỗi dynamic-M của Gemm trong XNNPACK.
   - Sinh nước đi + kiểm tra hợp lệ tối ưu (make/unmake trên mảng scratch, không cấp phát
     Chess mới cho từng nước thử).
-- Chế độ AI: Policy (1 forward) · MCTS 8/16/32/64/128/256/512 · MCTS theo thời gian
-  (1/2/5 giây) · MCTS ∞. Bản 1.3 đổi mặc định sang **MCTS 256 (batch 8)** — model
-  nhỏ cần đủ sims mới phát huy (bench 256 sims thắng Stockfish skill 0 depth 1
-  5–2–1, còn 32 sims chỉ 0,25). Có chọn cầm Trắng/Đen, đi lại, phong cấp, ghi log
-  suy luận + PV + thông tin EP/batch.
+- Chế độ AI: **Thuật toán** (alpha-beta + quiescence sâu 3, mặc định) · **Thuật toán
+  sâu** (sâu 4) · Policy (1 forward) · MCTS 8/16/32/64/128/256/512 · MCTS theo thời
+  gian (1/2/5 giây) · MCTS ∞. Có chọn cầm Trắng/Đen, đi lại, phong cấp, ghi log
+  suy luận + PV + thông tin nút/EP/batch.
 - **Chế độ Chess.com** (nút `Chess.com` trong app): WebView mở chess.com, script
-  `assets/chess_com_monitor.js` đọc FEN từ bàn cờ (ưu tiên `board.game.getFEN()`, fallback DOM),
-  gửi về Java qua cầu JavaScript có token, Engine/MCTS native phân tích rồi vẽ mũi tên
-  3 nước tốt nhất + eval + top nước ngay trên bàn cờ. Có nút bật/tắt gợi ý và chọn
-  Policy/MCTS 16–256/MCTS ∞ (mặc định, chạy liên tục và cập nhật gợi ý + PV theo thời gian thực
-  cho tới khi thế cờ đổi hoặc tắt gợi ý). Không tự động đi quân. App cờ local cũng có
-  `MCTS ∞` (bấm `Dừng & đi` để chốt nước tốt nhất hiện tại). Đây là app đồng hành dùng WebView, không sửa
-  APK chính thức của chess.com.
+  `assets/chess_com_monitor.js` tự đọc **FEN + lượt đi + người chơi + bàn lật**:
+  ưu tiên FEN đầy đủ từ `board.game`/attributes; fallback DOM dựng thế cờ, suy ra
+  quyền nhập thành, lượt đi từ `data-turn`/`game`/đồng hồ đang chạy (class +
+  `aria-label`/`data-color`), người chơi từ `game.getOrientation()` hoặc class
+  `flipped`/orientation. Java kiểm tra tính hợp lệ của lượt (`plausibleTurn`, tự lật
+  w/b nếu bên không đi đang bị chiếu), bỏ qua gợi ý và báo "Lượt đối thủ — chờ bạn"
+  khi chưa tới lượt người chơi; khi tới lượt mới vẽ mũi tên 3 nước tốt nhất + eval +
+  top/PV (mũi tên tự xoay theo bàn lật). Chế độ mặc định là Thuật toán alpha-beta;
+  có thể chọn Thuật toán sâu/Policy/MCTS 16–256/MCTS ∞ và bật/tắt gợi ý. Không tự
+  động đi quân. App cờ local cũng có `MCTS ∞` (bấm `Dừng & đi` để chốt nước tốt nhất
+  hiện tại). Đây là app đồng hành dùng WebView, không sửa APK chính thức của chess.com.
 - APK được **ký cố định** bằng `android/chessbrain.jks` (keystore side-load, mật khẩu
   `chessbrain123`/alias `chessbrain`) nên các bản sau cài đè lên bản trước không cần gỡ
   (riêng bản debug cũ trước `a9a4b80` phải gỡ một lần).
@@ -740,6 +768,7 @@ thành, en passant.
   `checkpoints/sf_distill_best.pt`, lấy cấu hình từ `checkpoints/boost_full.pt`,
   xuất cả `model.onnx` B=1 và `model_b8.onnx` B=8), sau đó commit
   `android/.../assets/model*.onnx`. Build release bằng `gradle assembleRelease`.
-- Version: `versionCode 5` / `versionName "1.4"` (30/12/2026): thêm **tư duy
-  giữ quân** (`Chess.moveSafety` + `Mcts.addChildren`) ở root MCTS cho cả app
-  local và chế độ Chess.com; model giữ nguyên `sf_distill_best.pt` (iteration 1116).
+- Version: `versionCode 6` / `versionName "1.5"` (30/12/2026): thêm lớp **thuật
+  toán alpha-beta + quiescence** (mặc định, kèm bản JS trong `brain.html`) và nâng
+  cấp **tự nhận biết thế cờ/lượt đi/người chơi/bàn lật** cho Chess.com; giữ tư duy
+  giữ quân; model giữ nguyên `sf_distill_best.pt` (iteration 1116).

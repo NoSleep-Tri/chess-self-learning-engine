@@ -19,10 +19,11 @@
       if (bridge) bridge.onMonitorStatus(msg, TOKEN);
     } catch (_) {}
   }
-  function sendState(fen, complete) {
+  function sendState(state) {
     try {
       if (!bridge) return false;
-      bridge.onBoardState(String(fen), !!complete, TOKEN);
+      bridge.onBoardState(String(state.fen), !!state.complete,
+        state.player || "", !!state.flipped, state.source || "", TOKEN);
       return true;
     } catch (_) {
       return false;
@@ -125,6 +126,98 @@
     return m[1].toLowerCase() === "w" ? m[2].toUpperCase() : m[2].toLowerCase();
   }
 
+  function nodeColorHint(node) {
+    if (!node) return null;
+    const parts = [];
+    try {
+      const cls = node.className && node.className.baseVal != null
+        ? node.className.baseVal : node.className || "";
+      parts.push(String(cls));
+    } catch (_) {}
+    try {
+      const attrs = ["aria-label", "title", "data-color", "data-player-color",
+                     "data-side", "data-orientation"];
+      for (const attr of attrs) {
+        const value = node.getAttribute && node.getAttribute(attr);
+        if (value) parts.push(String(value));
+      }
+    } catch (_) {}
+    const text = " " + parts.join(" ").toLowerCase() + " ";
+    if (/(^|[^a-z])white([^a-z]|$)/.test(text) ||
+        /\bclock-white\b/.test(text)) return "w";
+    if (/(^|[^a-z])black([^a-z]|$)/.test(text) ||
+        /\bclock-black\b/.test(text)) return "b";
+    return null;
+  }
+
+  function turnFromValue(value) {
+    if (value === true) return "w";
+    if (typeof value !== "string") return null;
+    const v = value.trim().toLowerCase();
+    if (v === "w" || v === "white" || v === "true") return "w";
+    if (v === "b" || v === "black") return "b";
+    return null;
+  }
+
+  function colorFromValue(value) {
+    if (value === true) return "w";
+    if (typeof value !== "string") return null;
+    const v = value.trim().toLowerCase();
+    if (v === "w" || v === "white" || v === "true") return "w";
+    if (v === "b" || v === "black" || v === "false") return "b";
+    return null;
+  }
+
+  function boardFlippedHint(board) {
+    let cur = board;
+    for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {
+      try {
+        const cls = String(cur.className && cur.className.baseVal != null
+          ? cur.className.baseVal : cur.className || "").toLowerCase();
+        if (/\bflipped\b/.test(cls) || /orientation-black/.test(cls)) return "b";
+        if (/orientation-white/.test(cls)) return "w";
+        const attr = cur.getAttribute &&
+          (cur.getAttribute("data-orientation") || cur.getAttribute("orientation") ||
+           cur.getAttribute("data-player-color") || cur.getAttribute("player-color"));
+        const c = colorFromValue(attr);
+        if (c) return c;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function detectPlayerColor(board) {
+    try {
+      const game = board.game;
+      if (game) {
+        const names = ["getOrientation", "orientation", "getPlayerColor",
+                       "playerColor", "getColor", "color"];
+        for (const name of names) {
+          try {
+            const value = typeof game[name] === "function" ? game[name]() : game[name];
+            const c = colorFromValue(value);
+            if (c) return c;
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    try {
+      const attrs = ["orientation", "data-orientation", "player-color",
+                     "data-player-color", "data-side"];
+      for (const attr of attrs) {
+        const c = colorFromValue(board.getAttribute && board.getAttribute(attr));
+        if (c) return c;
+      }
+    } catch (_) {}
+    return boardFlippedHint(board) || "w";
+  }
+
+  function isBoardFlipped(board) {
+    const c = boardFlippedHint(board);
+    if (c) return c === "b";
+    return detectPlayerColor(board) === "b";
+  }
+
   function detectTurn(board) {
     const candidates = [];
     try {
@@ -134,7 +227,8 @@
     try {
       const game = board.game;
       if (game) {
-        const names = ["getTurn", "turn", "getActiveColor", "activeColor"];
+        const names = ["getTurn", "turn", "getActiveColor", "activeColor",
+                       "getSideToMove", "sideToMove", "getPlayerToMove"];
         for (const name of names) {
           try {
             const value = typeof game[name] === "function" ? game[name]() : game[name];
@@ -144,18 +238,52 @@
       }
     } catch (_) {}
     for (const value of candidates) {
-      if (value === "white" || value === "w" || value === true) return "w";
-      if (value === "black" || value === "b") return "b";
+      const turn = turnFromValue(value);
+      if (turn) return turn;
     }
+    // Đồng hồ đang chạy trên chess.com: ưu tiên phần tử/cha có class trắng/đen.
     try {
-      const clocks = document.querySelectorAll(".clock-player-turn, [class*='clock'][class*='turn']");
-      for (const node of clocks) {
-        const cls = " " + String(node.className || "") + " ";
-        if (/\bclock-white\b|\bwhite\b/.test(cls)) return "w";
-        if (/\bclock-black\b|\bblack\b/.test(cls)) return "b";
+      const active = document.querySelectorAll(
+        ".clock-player-turn, [class*='clock'][class*='turn'], " +
+        "[class*='clock'][class*='active']");
+      for (const node of active) {
+        let cur = node;
+        for (let depth = 0; cur && depth < 5; depth++, cur = cur.parentElement) {
+          const hint = nodeColorHint(cur);
+          if (hint) return hint;
+        }
+      }
+    } catch (_) {}
+    try {
+      const sideClocks = document.querySelectorAll(
+        ".clock-white, .clock-black, [class*='clock-white'], [class*='clock-black']");
+      for (const node of sideClocks) {
+        const hint = nodeColorHint(node);
+        if (!hint) continue;
+        let isActive = false;
+        try {
+          const cls = String(node.className || "");
+          if (/\b(clock-player-turn|active|running|turn)\b/.test(cls)) isActive = true;
+          if (!isActive && node.querySelector &&
+              node.querySelector(".clock-player-turn, [class*='active']")) isActive = true;
+        } catch (_) {}
+        if (isActive) return hint;
       }
     } catch (_) {}
     return null;
+  }
+
+  function inferCastling(squares) {
+    let rights = "";
+    if (squares.get("e1") === "K") {
+      if (squares.get("h1") === "R") rights += "K";
+      if (squares.get("a1") === "R") rights += "Q";
+    }
+    if (squares.get("e8") === "k") {
+      if (squares.get("h8") === "r") rights += "k";
+      if (squares.get("a8") === "r") rights += "q";
+    }
+    return rights || "-";
   }
 
   function getDomFen(board) {
@@ -198,14 +326,24 @@
     }
     const turn = detectTurn(board);
     if (turn !== "w" && turn !== "b") return null;
-    return placement + " " + turn + " - - 0 1";
+    return placement + " " + turn + " " + inferCastling(squares) + " - 0 1";
   }
 
   function stateFor(board) {
     const full = getFullFen(board);
-    if (full) return { fen: full, complete: true, source: "game" };
+    const player = detectPlayerColor(board);
+    const flipped = isBoardFlipped(board);
+    if (full) {
+      return { fen: full, complete: true, source: "game",
+               player: player, flipped: flipped,
+               userTurn: full.split(/\s+/)[1] === player };
+    }
     const dom = getDomFen(board);
-    if (dom) return { fen: dom, complete: false, source: "dom" };
+    if (dom) {
+      return { fen: dom, complete: false, source: "dom",
+               player: player, flipped: flipped,
+               userTurn: dom.split(/\s+/)[1] === player };
+    }
     return null;
   }
 
@@ -282,7 +420,7 @@
 
   function squareCenter(board, square) {
     const r = board.getBoundingClientRect();
-    const flipped = board.classList ? board.classList.contains("flipped") : false;
+    const flipped = isBoardFlipped(board);
     let file = square.charCodeAt(0) - 97;
     let rank = Number(square[1]) - 1;
     if (flipped) {
@@ -439,7 +577,8 @@
       if (enabled) notify("Đã thấy bàn cờ • chưa đọc được thế cờ");
       return;
     }
-    const key = state.fen + (state.complete ? "|c" : "|d");
+    const key = state.fen + (state.complete ? "|c" : "|d") +
+      "|" + (state.player || "") + "|" + (state.flipped ? "f" : "n");
     if (key === previousKey) stable++;
     else { previousKey = key; stable = 1; }
 
@@ -449,10 +588,13 @@
     if (key === sentKey) return;
 
     sentKey = key;
-    if (!sendState(state.fen, state.complete)) {
+    if (!sendState(state)) {
       sentKey = "";
     } else {
-      notify(state.complete ? "Đã đọc thế cờ • đang phân tích" : "Đã đọc thế cờ (ước lượng)");
+      const side = state.player === "b" ? "Đen" : "Trắng";
+      const whose = state.userTurn ? "lượt bạn" : "lượt đối thủ";
+      notify((state.complete ? "Đã đọc thế cờ" : "Đã đọc thế cờ (ước lượng)") +
+        " • bạn cầm " + side + " • " + whose);
     }
   }
 

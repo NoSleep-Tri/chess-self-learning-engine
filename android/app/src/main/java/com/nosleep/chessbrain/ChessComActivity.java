@@ -52,7 +52,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class ChessComActivity extends Activity {
 
     private static final String[] MODES = {
-            "Policy (nhanh)", "MCTS 16", "MCTS 32", "MCTS 64", "MCTS 128", "MCTS 256", "MCTS ∞"
+            "Thuật toán", "Thuật toán sâu", "Policy (nhanh)", "MCTS 16", "MCTS 32", "MCTS 64",
+            "MCTS 128", "MCTS 256", "MCTS ∞"
     };
     private static final String START_URL = "https://www.chess.com/play/online";
 
@@ -73,6 +74,9 @@ public final class ChessComActivity extends Activity {
     private String monitorStatus = "Đang tải chess.com…";
     private String latestFen = "";
     private boolean latestComplete = true;
+    private String latestPlayer = "";
+    private String latestSource = "";
+    private boolean latestFlipped = false;
 
     private int dp(float value) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
@@ -114,7 +118,7 @@ public final class ChessComActivity extends Activity {
                 android.R.layout.simple_spinner_item, MODES);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         modeSpinner.setAdapter(adapter);
-        modeSpinner.setSelection(6); // MCTS ∞ — mặc định suy nghĩ không giới hạn
+        modeSpinner.setSelection(0); // Thuật toán alpha-beta — mạnh, nhanh, tự nhận biết thế cờ
         modeSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 reanalyzeLatest();
@@ -305,7 +309,7 @@ public final class ChessComActivity extends Activity {
 
     private String selectedMode() {
         Object item = modeSpinner == null ? null : modeSpinner.getSelectedItem();
-        return item == null ? "MCTS ∞" : item.toString();
+        return item == null ? "Thuật toán" : item.toString();
     }
 
     private void updateStatus() {
@@ -402,6 +406,67 @@ public final class ChessComActivity extends Activity {
         return any ? v : 0;
     }
 
+    /** Bên không phải đang đi không thể đang bị chiếu trong thế cờ hợp lệ. */
+    private static boolean plausibleTurn(Chess s) {
+        if (Chess.findKing(s.b, true) < 0 || Chess.findKing(s.b, false) < 0) {
+            return false;
+        }
+        int oppKing = Chess.findKing(s.b, !s.white);
+        return oppKing >= 0 && !Chess.isAttacked(s.b, oppKing, s.white);
+    }
+
+    private static String toggleFenTurn(String fen) {
+        String[] parts = fen.trim().split("\\s+");
+        if (parts.length < 2) return fen;
+        parts[1] = "b".equals(parts[1]) ? "w" : "b";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(parts[i]);
+        }
+        return sb.toString();
+    }
+
+    /** Tự nhận biết lượt đi: nếu FEN không hợp lệ theo lượt, thử lật w/b. */
+    private Chess parseAutoTurnFen(String fen, boolean[] corrected) {
+        Chess original = null;
+        try { original = Chess.fromFen(fen); } catch (Exception ignored) {}
+        if (original != null && plausibleTurn(original)) return original;
+        String toggledFen = toggleFenTurn(fen);
+        Chess toggled = null;
+        try { toggled = Chess.fromFen(toggledFen); } catch (Exception ignored) {}
+        if (toggled != null && plausibleTurn(toggled)) {
+            if (corrected != null) corrected[0] = true;
+            return toggled;
+        }
+        if (original != null
+                && Chess.findKing(original.b, true) >= 0
+                && Chess.findKing(original.b, false) >= 0) {
+            return original;
+        }
+        return null;
+    }
+
+    private static String normalizeColor(String value) {
+        if (value == null) return "";
+        String v = value.trim().toLowerCase(Locale.US);
+        if (v.equals("w") || v.equals("white")) return "w";
+        if (v.equals("b") || v.equals("black")) return "b";
+        return "";
+    }
+
+    private boolean latestUserTurn(Chess st) {
+        if ("w".equals(latestPlayer)) return st.white;
+        if ("b".equals(latestPlayer)) return !st.white;
+        return true;
+    }
+
+    private String latestPlayerLabel() {
+        if ("w".equals(latestPlayer)) return "Trắng";
+        if ("b".equals(latestPlayer)) return "Đen";
+        return "?";
+    }
+
     private void requestAnalysis(final String fen, final boolean complete) {
         if (!suggestionsOn.get()) return;
         if (engine == null) {
@@ -417,12 +482,17 @@ public final class ChessComActivity extends Activity {
         activeCancel = cancel;
         final String mode = selectedMode();
 
-        final Chess st;
-        try {
-            st = Chess.fromFen(fen);
-        } catch (Exception ex) {
+        boolean[] turnFixed = new boolean[]{false};
+        final Chess st = parseAutoTurnFen(fen, turnFixed);
+        if (st == null) {
             showOverlayMessage("FEN không hợp lệ");
             return;
+        }
+        final String useFen = turnFixed[0] ? toggleFenTurn(fen) : fen;
+        if (turnFixed[0]) {
+            latestFen = useFen;
+            monitorStatus = "Đã tự nhận biết lượt đi • " + (st.white ? "Trắng" : "Đen");
+            updateStatus();
         }
         final List<Chess.Move> legal = st.legalMoves();
         if (legal.isEmpty()) {
@@ -437,15 +507,34 @@ public final class ChessComActivity extends Activity {
             updateStatus();
             return;
         }
+        if (!latestUserTurn(st)) {
+            activeCancel = null;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("message", "Lượt đối thủ (" + (st.white ? "Trắng" : "Đen")
+                        + ") — chờ đến lượt bạn (bạn cầm " + latestPlayerLabel() + ")");
+                o.put("info", engine.provider() + " • " + mode
+                        + (latestFlipped ? " • bàn lật" : "")
+                        + (latestSource.isEmpty() ? "" : " • nguồn " + latestSource));
+                if (!complete) o.put("note", "FEN ước lượng");
+                callOverlayDraw(o);
+            } catch (Exception ignored) {}
+            monitorStatus = "Lượt đối thủ • chờ bạn (" + latestPlayerLabel() + ")";
+            updateStatus();
+            return;
+        }
 
-        showOverlayThinking(fen, complete, mode);
+        showOverlayThinking(useFen, complete, mode);
 
         analysisExec.execute(new Runnable() {
             @Override public void run() {
                 if (gen != analysisGen.get() || destroyed) return;
                 try {
                     final Mcts.SearchResult res;
-                    if (mode.startsWith("Policy")) {
+                    if (mode.startsWith("Thuật toán")) {
+                        final int depth = mode.contains("sâu") ? 4 : 3;
+                        res = Mcts.algorithmSearch(st, engine, depth, cancel);
+                    } else if (mode.startsWith("Policy")) {
                         res = Mcts.policySearch(st, engine);
                     } else {
                         final boolean infinite = mode.indexOf('∞') >= 0;
@@ -524,7 +613,17 @@ public final class ChessComActivity extends Activity {
         o.put("eval", String.format(Locale.US, "%+.2f", whiteV));
 
         JSONArray top = new JSONArray();
-        if (mode.startsWith("Policy") && res.policyEval != null) {
+        if (res.algorithmic) {
+            int n = Math.min(3, res.algoTopMoves.size());
+            for (int i = 0; i < n; i++) {
+                Chess.Move m = res.algoTopMoves.get(i);
+                JSONObject item = new JSONObject();
+                item.put("m", m.uci());
+                item.put("s", res.algoTopScores.get(i) + " cp");
+                top.put(item);
+            }
+            if (res.algoPv.length() > 0) o.put("pv", res.algoPv);
+        } else if (mode.startsWith("Policy") && res.policyEval != null) {
             final Engine.Eval ev = res.policyEval;
             final Chess snapshot = st;
             List<Chess.Move> sorted = new ArrayList<>(res.legal);
@@ -566,8 +665,14 @@ public final class ChessComActivity extends Activity {
         info.append(engine.provider()).append(" • ").append(mode);
         info.append(" • ").append(res.elapsedMs).append(" ms");
         if (res.evals > 0) info.append(" • ").append(res.evals).append(" NN");
-        if (!st.white) info.append(" • lượt Đen");
-        else info.append(" • lượt Trắng");
+        if (res.algorithmic) {
+            info.append(" • alpha-beta sâu ").append(res.algoDepth)
+                .append(" • ").append(res.algoNodes).append(" nút");
+        }
+        info.append(st.white ? " • lượt Trắng" : " • lượt Đen");
+        info.append(latestUserTurn(st) ? " (bạn)" : " (đối thủ)");
+        if (latestFlipped) info.append(" • bàn lật");
+        if (!latestSource.isEmpty()) info.append(" • nguồn ").append(latestSource);
         o.put("info", info.toString());
         if (!complete) o.put("note", "FEN ước lượng (thiếu quyền nhập thành / en passant)");
         return o;
@@ -604,6 +709,9 @@ public final class ChessComActivity extends Activity {
         info.append(" • ").append(done).append(" lượt");
         info.append(" • ").append(elapsedMs).append(" ms");
         info.append(st.white ? " • lượt Trắng" : " • lượt Đen");
+        info.append(latestUserTurn(st) ? " (bạn)" : " (đối thủ)");
+        if (latestFlipped) info.append(" • bàn lật");
+        if (!latestSource.isEmpty()) info.append(" • nguồn ").append(latestSource);
         o.put("info", info.toString());
         if (!complete) o.put("note", "FEN ước lượng (thiếu quyền nhập thành / en passant)");
         return o;
@@ -611,16 +719,23 @@ public final class ChessComActivity extends Activity {
 
     private final class Bridge {
         @JavascriptInterface
-        public void onBoardState(final String fen, final boolean complete, String token) {
+        public void onBoardState(final String fen, final boolean complete,
+                                 final String player, final boolean flipped,
+                                 final String source, String token) {
             if (token == null || !token.equals(bridgeToken)) return;
             if (fen == null) return;
             final String f = fen.trim();
             if (f.isEmpty() || f.length() > 220) return;
+            final String p = normalizeColor(player);
+            final String src = source == null ? "" : source.trim();
             main.post(new Runnable() {
                 @Override public void run() {
                     if (destroyed) return;
                     latestFen = f;
                     latestComplete = complete;
+                    latestPlayer = p;
+                    latestFlipped = flipped;
+                    latestSource = src;
                     if (!suggestionsOn.get()) return;
                     if (engine == null) {
                         monitorStatus = "Đã thấy thế cờ • đang nạp AI…";
