@@ -31,7 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MainActivity extends Activity {
 
     private static final String[] MODES = {
-            "Thuật toán", "Thuật toán sâu", "Policy (nhanh)", "MCTS 8", "MCTS 16", "MCTS 32", "MCTS 64",
+            "Thuật toán", "Thuật toán sâu", "Tự sửa", "Tự sửa sâu", "Policy (nhanh)",
+            "MCTS 8", "MCTS 16", "MCTS 32", "MCTS 64",
             "MCTS 128", "MCTS 256", "MCTS 512", "MCTS 1 giây", "MCTS 2 giây", "MCTS 5 giây", "MCTS ∞"
     };
     private static final String[] COLORS = {"Cầm Trắng", "Cầm Đen"};
@@ -414,6 +415,30 @@ public final class MainActivity extends Activity {
             sb.append(evalText(whiteV, snapshot)).append('\n');
             return sb.toString();
         }
+        if (res.refinement) {
+            if (res.bestMove != null) {
+                sb.append(String.format(Locale.US,
+                        "Tự sửa (nháp → phê bình → sửa, sâu %d): chọn %s sau %.2fs — %d vòng, %d nút, điểm %+d cp.\n",
+                        res.algoDepth, res.bestMove.uci(), elapsedMs / 1000.0,
+                        res.refineRounds, res.algoNodes, Math.round(res.algoScore)));
+                for (String line : res.refineTrace) {
+                    sb.append("  ").append(line).append('\n');
+                }
+                if (res.algoTopMoves.size() > 1) {
+                    sb.append("Top: ");
+                    for (int i = 0; i < res.algoTopMoves.size(); i++) {
+                        if (i > 0) sb.append("   ");
+                        sb.append(res.algoTopMoves.get(i).uci()).append(" (")
+                                .append(res.algoTopScores.get(i)).append(" cp)");
+                    }
+                    sb.append('\n');
+                }
+                if (res.canceled) sb.append("[đã dừng]\n");
+            }
+            float whiteV = snapshot.white ? res.rootValue : -res.rootValue;
+            sb.append(evalText(whiteV, snapshot)).append('\n');
+            return sb.toString();
+        }
         if (res.algorithmic) {
             if (res.bestMove != null) {
                 sb.append(String.format(Locale.US,
@@ -496,6 +521,9 @@ public final class MainActivity extends Activity {
                     if (mode.startsWith("Thuật toán")) {
                         final int depth = mode.contains("sâu") ? 4 : 3;
                         res = Mcts.algorithmSearch(snapshot, engine, depth, cancel);
+                    } else if (mode.startsWith("Tự sửa")) {
+                        final int depth = mode.contains("sâu") ? 4 : 3;
+                        res = Mcts.refinementSearch(snapshot, engine, depth, cancel);
                     } else if (mode.startsWith("Policy")) {
                         res = Mcts.policySearch(snapshot, engine);
                     } else {

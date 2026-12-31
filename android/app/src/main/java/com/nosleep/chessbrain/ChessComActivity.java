@@ -52,7 +52,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class ChessComActivity extends Activity {
 
     private static final String[] MODES = {
-            "Thuật toán", "Thuật toán sâu", "Policy (nhanh)", "MCTS 16", "MCTS 32", "MCTS 64",
+            "Thuật toán", "Thuật toán sâu", "Tự sửa", "Tự sửa sâu", "Policy (nhanh)",
+            "MCTS 16", "MCTS 32", "MCTS 64",
             "MCTS 128", "MCTS 256", "MCTS ∞"
     };
     private static final String START_URL = "https://www.chess.com/play/online";
@@ -534,6 +535,9 @@ public final class ChessComActivity extends Activity {
                     if (mode.startsWith("Thuật toán")) {
                         final int depth = mode.contains("sâu") ? 4 : 3;
                         res = Mcts.algorithmSearch(st, engine, depth, cancel);
+                    } else if (mode.startsWith("Tự sửa")) {
+                        final int depth = mode.contains("sâu") ? 4 : 3;
+                        res = Mcts.refinementSearch(st, engine, depth, cancel);
                     } else if (mode.startsWith("Policy")) {
                         res = Mcts.policySearch(st, engine);
                     } else {
@@ -666,8 +670,12 @@ public final class ChessComActivity extends Activity {
         info.append(" • ").append(res.elapsedMs).append(" ms");
         if (res.evals > 0) info.append(" • ").append(res.evals).append(" NN");
         if (res.algorithmic) {
-            info.append(" • alpha-beta sâu ").append(res.algoDepth)
+            info.append(res.refinement ? " • tự sửa" : " • alpha-beta");
+            info.append(" sâu ").append(res.algoDepth)
                 .append(" • ").append(res.algoNodes).append(" nút");
+            if (res.refinement && res.refineRounds > 0) {
+                info.append(" • ").append(res.refineRounds).append(" vòng");
+            }
         }
         info.append(st.white ? " • lượt Trắng" : " • lượt Đen");
         info.append(latestUserTurn(st) ? " (bạn)" : " (đối thủ)");

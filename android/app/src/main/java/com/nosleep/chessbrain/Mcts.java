@@ -75,12 +75,55 @@ public final class Mcts {
         public float rootValue;
         public Engine.Eval policyEval; // chỉ dùng cho chế độ Policy
         public boolean algorithmic;
+        public boolean refinement;
         public int algoDepth;
         public int algoNodes;
         public float algoScore;
         public String algoPv = "";
         public List<Chess.Move> algoTopMoves = new ArrayList<>();
         public List<Integer> algoTopScores = new ArrayList<>();
+        public Chess.Move refineDraft;
+        public int refineRounds;
+        public List<String> refineTrace = new ArrayList<>();
+    }
+
+    /** Tự sửa: policy sinh nháp -> phê bình (alpha-beta + SEE) -> sửa dần. */
+    public static SearchResult refinementSearch(Chess state, Engine eng,
+                                                 int depth, AtomicBoolean cancel) {
+        long t0 = System.currentTimeMillis();
+        SearchResult res = new SearchResult();
+        res.algorithmic = true;
+        res.refinement = true;
+        res.algoDepth = depth;
+        res.legal = state.legalMoves();
+        if (res.legal.isEmpty()) {
+            res.elapsedMs = System.currentTimeMillis() - t0;
+            return res;
+        }
+        float[] logits = null;
+        if (eng != null) {
+            try {
+                Engine.Eval ev = eng.eval(state);
+                res.policyEval = ev;
+                res.evals = 1;
+                res.evalPositions = 1;
+                logits = ev.logits;
+            } catch (Throwable ignored) {}
+        }
+        AlgoSearch.Result ar = AlgoSearch.refine(state, depth, 4, logits, cancel);
+        res.bestMove = ar.bestMove;
+        res.algoNodes = ar.nodes;
+        res.algoScore = ar.score;
+        res.algoTopMoves = ar.topMoves;
+        res.algoTopScores = ar.topScores;
+        res.canceled = ar.canceled;
+        res.refineDraft = ar.draftMove;
+        res.refineRounds = ar.refineSteps.size();
+        res.refineTrace = ar.refineTrace;
+        res.rootValue = (float) Math.tanh(ar.score / 400.0);
+        res.elapsedMs = System.currentTimeMillis() - t0;
+        if (ar.bestMove != null) res.algoPv = ar.bestMove.uci();
+        return res;
     }
 
     /** Tìm kiếm "như thuật toán": alpha-beta + quiescence (model xếp nước root). */

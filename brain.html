@@ -78,6 +78,8 @@
         <select id="modeSel">
           <option value="algo3" selected>Thuật toán alpha-beta sâu 3 (mạnh, nhanh)</option>
           <option value="algo4">Thuật toán alpha-beta sâu 4 (mạnh hơn, chậm hơn)</option>
+          <option value="refine3">Tự sửa: nháp → phê bình → sửa (sâu 3)</option>
+          <option value="refine4">Tự sửa sâu 4 (chậm hơn, sửa kỹ hơn)</option>
           <option value="policy">Policy (nhanh)</option>
           <option value="16">MCTS 16 lượt</option>
           <option value="40">MCTS 40 lượt</option>
@@ -835,6 +837,138 @@ function algoSearch(s, maxDepth, qdepth, policyLogits){
   return result;
 }
 
+/* ============ Tự sửa: sinh bản nháp (chưa phán xét) -> phê bình -> sửa dần ============ */
+const REFINE_SAFETY_PENALTY = 15.0;
+function refinePieceName(ch){
+  if (!ch) return 'quân';
+  return { p:'tốt', n:'mã', b:'tượng', r:'xe', q:'hậu', k:'vua' }[
+    String(ch).toLowerCase()] || 'quân';
+}
+function refineCritique(s, c){
+  const notes = [];
+  const after = applyMove(s, c.move);
+  const mate = legalMoves(after).length === 0 && inCheck(after);
+  if (mate){
+    notes.push('chiếu hết');
+  } else {
+    if (c.safety <= -1.0) notes.push(`treo ~${Math.abs(c.safety).toFixed(1)} pawn`);
+    else if (c.safety >= 0.75) notes.push(`an toàn +${c.safety.toFixed(1)}`);
+    if (inCheck(after)) notes.push('gây chiếu');
+  }
+  if (c.move.promo) notes.push('phong cấp ' + refinePieceName(c.move.promo));
+  if (c.move.epCapture) notes.push('ăn qua đường');
+  else {
+    const cap = s.b[c.move.to];
+    if (cap !== '.') notes.push('ăn ' + refinePieceName(cap));
+  }
+  c.note = notes.length ? notes.join(', ') : 'ổn định';
+}
+function refineSignedInt(v){ return (v >= 0 ? '+' : '') + v; }
+function refineSigned1(v){ return (v >= 0 ? '+' : '') + v.toFixed(1); }
+function refineSearch(s, maxDepth, qdepth, policyLogits){
+  const legal = legalMoves(s);
+  const result = { bestMove:null, score:0, nodes:0, topMoves:[], topScores:[],
+                   steps:[], trace:[], draftMove:null, depth:maxDepth };
+  if (!legal.length) return result;
+  const depths = [];
+  if (maxDepth <= 1) depths.push(Math.max(1, maxDepth));
+  else for (let d=2; d<=maxDepth; d++) depths.push(d);
+  const ctx = {
+    qdepth, nodes: 0,
+    history: Array.from({length:64}, () => new Array(64).fill(0)),
+    killers: Array.from({length:64}, () => [-1,-1])
+  };
+  const priorOf = m => policyLogits ? policyLogits[moveToIndex(m, s)] : 0;
+  let draft = null, draftPrior = -Infinity;
+  if (policyLogits){
+    for (const m of legal){
+      const v = priorOf(m);
+      if (v > draftPrior){ draftPrior = v; draft = m; }
+    }
+  }
+  if (!draft){
+    const k0 = Array.from({length:64}, () => [-1,-1]);
+    const h0 = Array.from({length:64}, () => new Array(64).fill(0));
+    draft = algoAlgoOrder(s, legal.slice(), 0, k0, h0)[0];
+  }
+  result.draftMove = draft;
+  result.trace.push(policyLogits
+    ? `Bản nháp 0 (chưa phán xét): ${moveUci(draft)} (policy ưu tiên nhất)`
+    : `Bản nháp 0 (chưa phán xét): ${moveUci(draft)}`);
+  let previousBest = draft;
+  let pool = legal.slice();
+  for (let ri=0; ri<depths.length; ri++){
+    const depth = depths[ri];
+    const seen = new Set(), unique = [];
+    for (const m of pool){
+      const u = moveUci(m);
+      if (!seen.has(u)){ seen.add(u); unique.push(m); }
+    }
+    const scored = [];
+    for (const m of unique){
+      const child = applyMove(s, m);
+      const score = -algoNegamax(child, depth-1, -ALGO_INF, ALGO_INF, 1, ctx);
+      const safety = moveSafetyJs(s, m, 4);
+      const penalty = Math.max(0, -safety) * REFINE_SAFETY_PENALTY;
+      const rank = score - penalty;
+      const prior = policyLogits ? priorOf(m) : 0;
+      const c = { move:m, score, safety, rank, prior, note:'' };
+      refineCritique(s, c);
+      scored.push(c);
+    }
+    scored.sort((a, b) => (b.rank - a.rank) || (b.score - a.score) ||
+      (b.safety - a.safety) || (b.prior - a.prior) ||
+      (moveUci(a.move) < moveUci(b.move) ? -1 :
+       moveUci(a.move) > moveUci(b.move) ? 1 : 0));
+    const best = scored[0];
+    const draftUci = moveUci(draft);
+    const bestUci = moveUci(best.move);
+    const draftC = scored.find(c => moveUci(c.move) === draftUci) || null;
+    let draftNote = '';
+    if (draftUci === bestUci) draftNote = 'Giữ bản nháp sau khi kiểm chứng.';
+    else if (!draftC) draftNote = 'Bản nháp bị loại khỏi vòng sâu.';
+    else if (draftC.safety <= -1.0)
+      draftNote = `Bản nháp bị bắt lỗi: treo ~${Math.abs(draftC.safety).toFixed(1)} pawn; sửa thành ${bestUci}.`;
+    else draftNote = `Bản nháp thua điểm sâu hơn; sửa thành ${bestUci}.`;
+    const change = (previousBest && moveUci(previousBest) !== bestUci)
+      ? ` (đổi từ ${moveUci(previousBest)})` : '';
+    const text = `Vòng ${ri+1} (sâu ${depth}): chọn ${bestUci} ` +
+      `${refineSignedInt(best.score)} cp, safety ${refineSigned1(best.safety)}` +
+      `${change}. ${draftNote}`;
+    result.trace.push(text);
+    const topTxt = scored.slice(0, 3).map(c =>
+      `${moveUci(c.move)} ${refineSignedInt(c.score)}cp safe ` +
+      `${refineSigned1(c.safety)} (${c.note})`).join(' | ');
+    result.trace.push('   Ứng viên: ' + topTxt);
+    result.steps.push({ round:ri+1, depth, bestMove:best.move,
+      bestScore:best.score, bestSafety:best.safety,
+      candidates:scored.slice(0, 5), text });
+    previousBest = best.move;
+    if (ri === depths.length - 1){
+      result.bestMove = best.move;
+      result.score = best.score;
+      result.topMoves = scored.slice(0, 3).map(c => c.move);
+      result.topScores = scored.slice(0, 3).map(c => c.score);
+    }
+    const nextPool = scored.slice(0, 5).map(c => c.move);
+    const extras = [draft];
+    if (policyLogits){
+      const topPolicy = legal.slice().sort((a, b) =>
+        (priorOf(b) - priorOf(a)) ||
+        (moveUci(a) < moveUci(b) ? -1 : moveUci(a) > moveUci(b) ? 1 : 0));
+      for (const m of topPolicy.slice(0, 3)) extras.push(m);
+    }
+    for (const m of extras){
+      if (!m) continue;
+      const u = moveUci(m);
+      if (!nextPool.some(x => moveUci(x) === u)) nextPool.push(m);
+    }
+    pool = nextPool;
+  }
+  result.nodes = ctx.nodes;
+  return result;
+}
+
 /* ============ MCTS thu gọn cho trình duyệt (chia lát -> suy luận mượt) ============ */
 const MATERIAL_GUARD = true;
 const MATERIAL_GUARD_BETA = 2.0;
@@ -877,6 +1011,15 @@ async function searchMove(s, onTick){
     return { move: ar.bestMove || legal[0], legal, root: null, mode: 'algo',
              depth, score: ar.score, nodes: ar.nodes,
              topMoves: ar.topMoves, topScores: ar.topScores, fwd };
+  }
+  if (mode === 'refine3' || mode === 'refine4'){
+    const depth = mode === 'refine4' ? 4 : 3;
+    const fwd = forward(encode(s));
+    const rr = refineSearch(s, depth, 4, fwd.logits);
+    return { move: rr.bestMove || legal[0], legal, root: null, mode: 'refine',
+             depth, score: rr.score, nodes: rr.nodes,
+             topMoves: rr.topMoves, topScores: rr.topScores,
+             draftMove: rr.draftMove, trace: rr.trace, steps: rr.steps, fwd };
   }
   if (mode === 'policy'){
     const fwd = forward(encode(s));
@@ -956,6 +1099,21 @@ const PIECE_VN = { P:'tốt', N:'mã', B:'tượng', R:'xe', Q:'hậu', K:'vua' 
 function finishThink(s, res, t0){
   const m = res.move;
   if (!m){ thinkAdd('✖ Không tìm được nước hợp lệ.', 'dim'); return; }
+  if (res.mode === 'refine'){
+    thinkAdd(`🔁 Tự sửa (nháp → phê bình → sửa) sâu ${res.depth}: chọn ${moveUci(m)} (${sec(t0)}) — `
+      + `${res.steps.length} vòng, ${res.nodes} nút, điểm ${res.score >= 0 ? '+' : ''}${res.score} cp.`, 'hl');
+    for (const line of (res.trace || []))
+      thinkAdd('   ' + line, line.startsWith('Bản nháp') ? 'dim' : '');
+    if (res.topMoves && res.topMoves.length > 1){
+      thinkAdd('   Ứng viên cuối: ' + res.topMoves.map((x, i) =>
+        `${moveUci(x)} ${res.topScores[i] >= 0 ? '+' : ''}${res.topScores[i]} cp`).join('   '), 'dim');
+    }
+    const vw = evaluateWhiteAlgo(s) / 100;
+    thinkAdd('   Đánh giá tĩnh (Trắng): ' + (vw >= 0 ? '+' : '') + vw.toFixed(2) +
+      ' — ' + (vw > 0.15 ? 'Trắng tốt hơn' : vw < -0.15 ? 'Đen tốt hơn' : 'cân bằng') +
+      ' | ' + materialText(), 'dim');
+    return;
+  }
   if (res.mode === 'algo'){
     const capSq = s.b[m.to];
     const after = applyMove(s, m);
@@ -1146,7 +1304,9 @@ function scheduleAi(){
       ? '⚡ Chế độ Policy: chọn thẳng nước có logit cao nhất (không tìm kiếm).'
       : (mode === 'algo3' || mode === 'algo4')
         ? `🧮 Thuật toán alpha-beta + quiescence sâu ${mode === 'algo4' ? 4 : 3} — ${legal.length} nước hợp lệ`
-        : `🔍 MCTS ${mode} lượt — ${legal.length} nước hợp lệ`, 'dim');
+        : (mode === 'refine3' || mode === 'refine4')
+          ? `🔁 Tự sửa: nháp → phê bình → sửa, sâu ${mode === 'refine4' ? 4 : 3} — ${legal.length} nước hợp lệ`
+          : `🔍 MCTS ${mode} lượt — ${legal.length} nước hợp lệ`, 'dim');
   }
   const live = wantThink ? thinkAdd('🧠 Phân tích thế cờ…', 'live') : null;
   const onTick = wantThink ? (i, root, sims) => {

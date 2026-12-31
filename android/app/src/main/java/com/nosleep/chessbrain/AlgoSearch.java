@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -23,6 +24,30 @@ public final class AlgoSearch {
         public boolean canceled;
         public List<Chess.Move> topMoves = new ArrayList<>();
         public List<Integer> topScores = new ArrayList<>();
+        // Tự sửa: nháp (policy) -> phê bình -> sửa dần
+        public boolean refinement;
+        public Chess.Move draftMove;
+        public List<RefineStep> refineSteps = new ArrayList<>();
+        public List<String> refineTrace = new ArrayList<>();
+    }
+
+    public static final class RefineCandidate {
+        public Chess.Move move;
+        public int score;
+        public float safety;
+        public float rank;
+        public float prior;
+        public String note = "";
+    }
+
+    public static final class RefineStep {
+        public int round;
+        public int depth;
+        public Chess.Move bestMove;
+        public int bestScore;
+        public float bestSafety;
+        public List<RefineCandidate> candidates = new ArrayList<>();
+        public String text = "";
     }
 
     private static final int[] PST_PAWN = table(new int[]{
@@ -265,6 +290,229 @@ public final class AlgoSearch {
         searcher.maxDepth = maxDepth;
         if (policyLogits == null) searcher.initOrder(board);
         return searcher.run(board, result);
+    }
+
+    private static final float REFINE_SAFETY_PENALTY = 15.0f;
+
+    private static float refinePrior(Chess board, float[] logits, Chess.Move m) {
+        return logits == null ? 0f : logits[board.moveToIndex(m)];
+    }
+
+    private static String refinePieceName(char ch) {
+        switch (lower(ch)) {
+            case 'p': return "tốt";
+            case 'n': return "mã";
+            case 'b': return "tượng";
+            case 'r': return "xe";
+            case 'q': return "hậu";
+            case 'k': return "vua";
+            default: return "quân";
+        }
+    }
+
+    private static void refineAddNote(StringBuilder sb, String note) {
+        if (sb.length() > 0) sb.append(", ");
+        sb.append(note);
+    }
+
+    /** Ghi chú phê bình cho một nước ứng viên (khớp refine_reasoner.py). */
+    private static void critique(Chess board, RefineCandidate c) {
+        StringBuilder sb = new StringBuilder();
+        Chess after = Chess.applyMove(board, c.move);
+        boolean mate = after.legalMoves().isEmpty() && after.inCheck();
+        if (mate) {
+            refineAddNote(sb, "chiếu hết");
+        } else {
+            if (c.safety <= -1.0f) {
+                refineAddNote(sb, String.format(Locale.US, "treo ~%.1f pawn",
+                        Math.abs(c.safety)));
+            } else if (c.safety >= 0.75f) {
+                refineAddNote(sb, String.format(Locale.US, "an toàn +%.1f", c.safety));
+            }
+            if (after.inCheck()) refineAddNote(sb, "gây chiếu");
+        }
+        if (c.move.promo != 0) {
+            refineAddNote(sb, "phong cấp " + refinePieceName(c.move.promo));
+        }
+        if (c.move.epCapture) {
+            refineAddNote(sb, "ăn qua đường");
+        } else if (board.b[c.move.to] != '.') {
+            refineAddNote(sb, "ăn " + refinePieceName(board.b[c.move.to]));
+        }
+        c.note = sb.length() > 0 ? sb.toString() : "ổn định";
+    }
+
+    /** Tìm nước theo vòng: nháp -> phê bình -> sửa -> sâu hơn. */
+    public static Result refine(Chess board, int maxDepth, int qdepth,
+                                float[] policyLogits, AtomicBoolean cancel) {
+        Result result = new Result();
+        result.refinement = true;
+        List<Chess.Move> legal = board.legalMoves();
+        if (legal.isEmpty()) return result;
+
+        int[] depths;
+        if (maxDepth <= 1) {
+            depths = new int[]{Math.max(1, maxDepth)};
+        } else {
+            depths = new int[maxDepth - 1];
+            for (int i = 0; i < depths.length; i++) depths[i] = i + 2;
+        }
+        Searcher searcher = new Searcher(qdepth, cancel);
+        Chess.Move draft = null;
+        if (policyLogits != null) {
+            float bestPrior = Float.NEGATIVE_INFINITY;
+            for (Chess.Move m : legal) {
+                float v = refinePrior(board, policyLogits, m);
+                if (v > bestPrior) {
+                    bestPrior = v;
+                    draft = m;
+                }
+            }
+        } else {
+            List<Chess.Move> copy = new ArrayList<>(legal);
+            searcher.order(board, copy, 0);
+            draft = copy.get(0);
+        }
+        result.draftMove = draft;
+        result.refineTrace.add(policyLogits != null
+                ? "Bản nháp 0 (chưa phán xét): " + draft.uci() + " (policy ưu tiên nhất)"
+                : "Bản nháp 0 (chưa phán xét): " + draft.uci());
+
+        Chess.Move previousBest = draft;
+        List<Chess.Move> pool = new ArrayList<>(legal);
+        for (int ri = 0; ri < depths.length; ri++) {
+            int depth = depths[ri];
+            List<Chess.Move> unique = new ArrayList<>();
+            java.util.HashSet<String> seen = new java.util.HashSet<>();
+            for (Chess.Move m : pool) {
+                if (seen.add(m.uci())) unique.add(m);
+            }
+            List<RefineCandidate> scored = new ArrayList<>();
+            for (Chess.Move m : unique) {
+                if (cancel != null && cancel.get()) { searcher.abort = true; break; }
+                Chess child = Chess.applyMove(board, m);
+                int score = -searcher.negamax(child, depth - 1, -INF, INF, 1);
+                if (searcher.abort) break;
+                float safety = Chess.moveSafety(board, m, 4);
+                float penalty = Math.max(0f, -safety) * REFINE_SAFETY_PENALTY;
+                float rank = (float) score - penalty;
+                float prior = refinePrior(board, policyLogits, m);
+                RefineCandidate c = new RefineCandidate();
+                c.move = m;
+                c.score = score;
+                c.safety = safety;
+                c.rank = rank;
+                c.prior = prior;
+                critique(board, c);
+                scored.add(c);
+            }
+            if (searcher.abort || scored.isEmpty()) {
+                result.canceled = true;
+                break;
+            }
+            Collections.sort(scored, new Comparator<RefineCandidate>() {
+                @Override public int compare(RefineCandidate a, RefineCandidate b) {
+                    int c = Float.compare(b.rank, a.rank);
+                    if (c != 0) return c;
+                    c = Integer.compare(b.score, a.score);
+                    if (c != 0) return c;
+                    c = Float.compare(b.safety, a.safety);
+                    if (c != 0) return c;
+                    c = Float.compare(b.prior, a.prior);
+                    if (c != 0) return c;
+                    return a.move.uci().compareTo(b.move.uci());
+                }
+            });
+            RefineCandidate best = scored.get(0);
+            String draftUci = draft.uci();
+            String bestUci = best.move.uci();
+            String draftNote = "";
+            if (draftUci.equals(bestUci)) {
+                draftNote = "Giữ bản nháp sau khi kiểm chứng.";
+            } else {
+                RefineCandidate draftC = null;
+                for (RefineCandidate c : scored) {
+                    if (c.move.uci().equals(draftUci)) { draftC = c; break; }
+                }
+                if (draftC == null) {
+                    draftNote = "Bản nháp bị loại khỏi vòng sâu.";
+                } else if (draftC.safety <= -1.0f) {
+                    draftNote = String.format(Locale.US,
+                            "Bản nháp bị bắt lỗi: treo ~%.1f pawn; sửa thành %s.",
+                            Math.abs(draftC.safety), bestUci);
+                } else {
+                    draftNote = "Bản nháp thua điểm sâu hơn; sửa thành " + bestUci + ".";
+                }
+            }
+            String change = previousBest != null
+                    && !previousBest.uci().equals(bestUci)
+                    ? " (đổi từ " + previousBest.uci() + ")" : "";
+            String text = String.format(Locale.US,
+                    "Vòng %d (sâu %d): chọn %s %+d cp, safety %+.1f%s. %s",
+                    ri + 1, depth, bestUci, best.score, best.safety, change, draftNote);
+            RefineStep step = new RefineStep();
+            step.round = ri + 1;
+            step.depth = depth;
+            step.bestMove = best.move;
+            step.bestScore = best.score;
+            step.bestSafety = best.safety;
+            int candKeep = Math.min(5, scored.size());
+            for (int i = 0; i < candKeep; i++) step.candidates.add(scored.get(i));
+            step.text = text;
+            result.refineSteps.add(step);
+            result.refineTrace.add(text);
+
+            StringBuilder topTxt = new StringBuilder();
+            for (int i = 0; i < Math.min(3, scored.size()); i++) {
+                if (i > 0) topTxt.append(" | ");
+                RefineCandidate c = scored.get(i);
+                topTxt.append(String.format(Locale.US,
+                        "%s %+dcp safe %+.1f (%s)", c.move.uci(), c.score,
+                        c.safety, c.note));
+            }
+            result.refineTrace.add("   Ứng viên: " + topTxt);
+
+            if (ri == depths.length - 1) {
+                result.bestMove = best.move;
+                result.score = best.score;
+                for (int i = 0; i < Math.min(3, scored.size()); i++) {
+                    result.topMoves.add(scored.get(i).move);
+                    result.topScores.add(scored.get(i).score);
+                }
+            }
+            previousBest = best.move;
+
+            List<Chess.Move> nextPool = new ArrayList<>();
+            for (int i = 0; i < Math.min(5, scored.size()); i++) {
+                nextPool.add(scored.get(i).move);
+            }
+            List<Chess.Move> extras = new ArrayList<>();
+            extras.add(draft);
+            if (policyLogits != null) {
+                List<Chess.Move> topPolicy = new ArrayList<>(legal);
+                final Chess root = board;
+                final float[] lg = policyLogits;
+                Collections.sort(topPolicy, new Comparator<Chess.Move>() {
+                    @Override public int compare(Chess.Move a, Chess.Move b) {
+                        int c = Float.compare(refinePrior(root, lg, b),
+                                refinePrior(root, lg, a));
+                        if (c != 0) return c;
+                        return a.uci().compareTo(b.uci());
+                    }
+                });
+                for (int i = 0; i < Math.min(3, topPolicy.size()); i++) {
+                    extras.add(topPolicy.get(i));
+                }
+            }
+            java.util.HashSet<String> used = new java.util.HashSet<>();
+            for (Chess.Move m : nextPool) used.add(m.uci());
+            for (Chess.Move m : extras) {
+                if (m != null && used.add(m.uci())) nextPool.add(m);
+            }
+            pool = nextPool;
+        }
+        result.nodes = searcher.nodes;
+        return result;
     }
 
     private static final class Searcher {

@@ -70,6 +70,8 @@ lại, value đúng dấu 83,5%, MAE 0,297 (base 0,581). Đấu thử: thắng b
 | `chess_game.py` | Biểu diễn bàn cờ → planes; mã hoá/giải mã nước (4672); `material_z()` |
 | `network.py` | Residual CNN + 2 head: policy (4672 logits), value (scalar) |
 | `mcts.py` | Cây MCTS, PUCT, expansion, backup, Dirichlet noise |
+| `algo_search.py` | Thuật toán alpha-beta + quiescence + đánh giá tĩnh centipawn (lớp tìm kiếm tường minh) |
+| `refine_reasoner.py` | **Tự sửa**: policy sinh bản nháp → phê bình (alpha-beta + SEE) → sửa dần qua các vòng sâu hơn |
 | `self_play.py` | Sinh một ván tự chơi, tạo training examples |
 | `trainer.py` | Replay buffer, training step, save/load checkpoint |
 | `train.py` | Vòng lặp học tăng cường: self-play → (thầy) → train → checkpoint |
@@ -656,6 +658,33 @@ Bên cạnh MCTS/neural, engine có lớp suy luận tường minh kiểu thuậ
   **23/23 FEN** ở depth 1–3 (khác biệt nước đi chỉ ở thế cờ hoà điểm do thứ tự
   nước; root có policy neural nên không gặp trên app). Toàn bộ Java compile OK.
 
+### Tự sửa: nháp → phê bình → sửa dần (31/12/2026)
+
+Lấy cảm hứng từ mô hình sinh văn bản chưa phán xét rồi tự sửa: `refine_reasoner.py`
+(bản JS trong `brain_template.html`, bản Java `AlgoSearch.refine`) chạy một vòng lặp
+có thể quan sát được:
+
+1. **Bản nháp 0 (chưa phán xét):** policy neural chọn nước có logit cao nhất (một
+   forward), không kiểm tra đúng/sai.
+2. **Phê bình:** với từng ứng viên, alpha-beta + quiescence chấm điểm sâu dần
+   (2 → 3 → 4) và `move_safety` (SEE) bắt lỗi treo quân; xếp hạng = điểm cp −
+   15 × số pawn safety âm.
+3. **Sửa:** vòng sau chỉ giữ top-5 ứng viên + bản nháp + top-3 policy, chấm lại ở
+   depth sâu hơn; hoà mọi tiêu chí thì giữ bản nháp policy. Kết quả trả về nước
+   cuối, điểm, số nút và **trace từng vòng** (dòng suy luận trong UI).
+
+- **Chế độ:** Android `Tự sửa` (sâu 3) / `Tự sửa sâu` (sâu 4); `brain.html` có
+  `Tự sửa: nháp → phê bình → sửa (sâu 3)` và `Tự sửa sâu 4`. Mặc định vẫn là
+  Thuật toán alpha-beta sâu 3 để giữ tốc độ.
+- **Kiểm chứng:** `test_refine.py` (bắt lỗi treo tượng do policy đề xuất, giữ mate,
+  tie-break bản nháp, không sửa board gốc); JS/Java/Python khớp nước/draft/điểm/
+  top-3/trace trên 5 thế cờ mẫu. Trên 120 thế cờ khó (policy top đang treo quân):
+  **120/120** bản nháp bị bắt lỗi; sau tự sửa còn **9/120** nước cuối còn safety
+  âm (giảm từ 100% xuống 7,5%), **116/120** cải thiện safety, **105/120** đạt
+  safety tối đa của thế cờ; trung bình 0,67–0,75 giây/thế cờ (depth 3, Python).
+- **Không cần train lại:** model vẫn là `sf_distill_best.pt` (iteration 1116);
+  vòng tự sửa là lớp suy luận tất định bọc quanh policy/value, không sửa trọng số.
+
 ### Value head biết giá trị quân (diag_material)
 
 | Thế cờ | Trước | Sau |
@@ -743,7 +772,8 @@ thành, en passant.
   - Sinh nước đi + kiểm tra hợp lệ tối ưu (make/unmake trên mảng scratch, không cấp phát
     Chess mới cho từng nước thử).
 - Chế độ AI: **Thuật toán** (alpha-beta + quiescence sâu 3, mặc định) · **Thuật toán
-  sâu** (sâu 4) · Policy (1 forward) · MCTS 8/16/32/64/128/256/512 · MCTS theo thời
+  sâu** (sâu 4) · **Tự sửa** / **Tự sửa sâu** (policy sinh nháp → phê bình → sửa
+  dần, có trace từng vòng) · Policy (1 forward) · MCTS 8/16/32/64/128/256/512 · MCTS theo thời
   gian (1/2/5 giây) · MCTS ∞. Có chọn cầm Trắng/Đen, đi lại, phong cấp, ghi log
   suy luận + PV + thông tin nút/EP/batch.
 - **Chế độ Chess.com** (nút `Chess.com` trong app): WebView mở chess.com, script
@@ -755,7 +785,7 @@ thành, en passant.
   w/b nếu bên không đi đang bị chiếu), bỏ qua gợi ý và báo "Lượt đối thủ — chờ bạn"
   khi chưa tới lượt người chơi; khi tới lượt mới vẽ mũi tên 3 nước tốt nhất + eval +
   top/PV (mũi tên tự xoay theo bàn lật). Chế độ mặc định là Thuật toán alpha-beta;
-  có thể chọn Thuật toán sâu/Policy/MCTS 16–256/MCTS ∞ và bật/tắt gợi ý. Không tự
+  có thể chọn Thuật toán sâu/Tự sửa/Tự sửa sâu/Policy/MCTS 16–256/MCTS ∞ và bật/tắt gợi ý. Không tự
   động đi quân. App cờ local cũng có `MCTS ∞` (bấm `Dừng & đi` để chốt nước tốt nhất
   hiện tại). Đây là app đồng hành dùng WebView, không sửa APK chính thức của chess.com.
 - APK được **ký cố định** bằng `android/chessbrain.jks` (keystore side-load, mật khẩu
@@ -768,7 +798,7 @@ thành, en passant.
   `checkpoints/sf_distill_best.pt`, lấy cấu hình từ `checkpoints/boost_full.pt`,
   xuất cả `model.onnx` B=1 và `model_b8.onnx` B=8), sau đó commit
   `android/.../assets/model*.onnx`. Build release bằng `gradle assembleRelease`.
-- Version: `versionCode 6` / `versionName "1.5"` (30/12/2026): thêm lớp **thuật
-  toán alpha-beta + quiescence** (mặc định, kèm bản JS trong `brain.html`) và nâng
-  cấp **tự nhận biết thế cờ/lượt đi/người chơi/bàn lật** cho Chess.com; giữ tư duy
-  giữ quân; model giữ nguyên `sf_distill_best.pt` (iteration 1116).
+- Version: `versionCode 7` / `versionName "1.6"` (31/12/2026): thêm chế độ **Tự sửa**
+  (nháp → phê bình → sửa dần) vào app local, Chess.com và `brain.html`, kèm trace
+  từng vòng trong dòng suy luận; giữ Thuật toán alpha-beta làm mặc định và giữ tư
+  duy giữ quân; model giữ nguyên `sf_distill_best.pt` (iteration 1116).
